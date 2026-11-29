@@ -12,6 +12,7 @@ from src.icons import TaskIcon as FluentIcon
 from src.interaction.BD2Interaction import InputTargetChanged
 from src.tasks.BaseBD2Task import (
     FIEND_HUNT_REWARD_TITLE,
+    GOLDEN_ARENA_REWARD_TITLE,
     RANK_OVERLAY_TITLES,
     RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS,
     BaseBD2Task,
@@ -70,7 +71,8 @@ PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
 PVP_MULTIPLIER_OCR_REFERENCE_ROI = (800, 213, 65, 33)  # 1280×720 参考
 PVP_AUTO_BATTLE_CLICK_REFERENCE = (2026, 1291)  # 2560×1440 参考
 PVP_STAGE_CLICK_REFERENCE_OFFSET = (0, -75)  # 1920×1080 参考位移
-PVP_BATTLE_START_SCREEN_POINT = (1381, 1061)  # 2560×1440 参考
+PVP_BATTLE_START_SCREEN_POINT = (1389, 1082)  # 2560×1440 参考
+PVP_BATTLE_START_SCREEN_ROI = (1185, 1040, 415, 85)
 PVP_FREE_AP_SWITCH_SCREEN_POINT = (1732, 557)  # 2560×1440 参考
 PVP_FREE_AP_BALANCE_SCREEN_ROI = (2040, 48, 380, 60)  # 2560×1440 参考
 PVP_AUTO_BATTLE_CANCEL_SCREEN_ROI = (970, 1040, 203, 85)
@@ -205,7 +207,8 @@ class PVPTask(BaseBD2Task):
             {
                 "竞技场战斗倍数": (
                     "目标鸡尾酒消耗倍率，支持 1～40 的任意整数（含 2 倍）。"
-                    "AP 不足时会临时降到 1。"
+                    "仅用免费鸡尾酒时，倍率最多取已确认的剩余瓶数。"
+                    "开战提示 AP 不足时降到 1 倍重试。"
                 ),
                 "PVP OCR 阈值": "镜中之战流程 OCR 使用的最低可信度。",
                 "PVP 结算基准等待分钟": "1 倍自动战斗结算最长等待时间，实际等待为该值除以倍率。",
@@ -264,7 +267,7 @@ class PVPTask(BaseBD2Task):
             self.info_set("状态", "镜中之战跳过失败：未能确认返回主页。")
             return False
         if start_state == "ap_depleted":
-            outcome = self._skip_cocktail_battle("1 倍战斗所需的鲜血鸡尾酒不足")
+            outcome = self._skip_cocktail_battle("1 倍战斗所需的鲜血鸡尾酒不足", depleted=True)
             return outcome != "home_recovery_failed"
         if start_state == "ap_shortage":
             self.info_set("状态", "1 倍仍 AP 不足。")
@@ -488,7 +491,9 @@ class PVPTask(BaseBD2Task):
                         self.info_set("当前阶段", f"处理 {phase}{action_name}")
                         after_sleep = (
                             PVP_SEASON_REWARD_AFTER_CLICK_SECONDS
-                            if action_name in ("赛季奖励", FIEND_HUNT_REWARD_TITLE)
+                            if action_name in (
+                                "赛季奖励", FIEND_HUNT_REWARD_TITLE, GOLDEN_ARENA_REWARD_TITLE,
+                            )
                             else PVP_RANK_PAGE_AFTER_CLICK_SECONDS
                         )
                         try:
@@ -615,6 +620,9 @@ class PVPTask(BaseBD2Task):
             self._save_flow_diagnostic("pvp_auto_battle_failed")
             return "failed", multiplier
 
+        return self._submit_auto_battle(multiplier)
+
+    def _open_battle_menu(self):
         menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
         # 2026-09 客户端改版把按钮热区收到图标/背板上（RPT-20260905-201103），
         # OCR 标签中心点击不再打开弹窗；先点校准图标位，未验证到弹窗再兜底
@@ -670,31 +678,59 @@ class PVPTask(BaseBD2Task):
         if not found_menu:
             self.log_info("镜中之战：多次点击后自动战斗菜单仍未出现。")
             self._save_flow_diagnostic("pvp_auto_battle_failed")
-            return "failed", multiplier
+        return found_menu
 
+    def _submit_auto_battle(self, multiplier):
+        if not self._open_battle_menu():
+            return "failed", multiplier
+        balance = None
         if self._allow_paid_cocktail():
             # 允许消耗背包内的非免费鸡尾酒：不再强制勾住「仅用免费鸡尾酒」。
             self._ensure_free_ap_disabled()
         else:
             balance = self._confirm_free_ap_balance()
             if balance == 0:
-                return self._skip_cocktail_battle("免费鲜血鸡尾酒已耗尽"), multiplier
+                return self._skip_cocktail_battle("免费鲜血鸡尾酒已耗尽", depleted=True), multiplier
             if balance is not None and balance < multiplier:
-                multiplier = 1
+                multiplier = balance
                 self.info_set("目标倍率", multiplier)
-                self.log_info(f"镜中之战：免费鲜血鸡尾酒剩余 {balance}，按 1 倍执行。")
+                self.log_info(
+                    f"镜中之战：免费鲜血鸡尾酒剩余 {balance}，按 {multiplier} 倍执行。"
+                )
             if not self._ensure_free_ap_enabled():
                 return self._skip_cocktail_battle("未能开启仅用免费鸡尾酒"), multiplier
         if not self._ensure_multiplier(multiplier):
             return "failed", multiplier
         self._select_max_battle_count()
 
-        if self._skip_weekly_settlement():
-            return "settlement", multiplier
-        self.info_set("当前阶段", "点击战斗开始")
-        self.info_set("PVP 开始战斗 OCR", "跳过前置 OCR，按固定比例点击")
-        self._click_screen_reference(*PVP_BATTLE_START_SCREEN_POINT, after_sleep=2.0)
-        return self._wait_battle_start_or_ap_shortage(multiplier), multiplier
+        start_roi = self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI)
+        for attempt in range(2):
+            if self._skip_weekly_settlement():
+                return "settlement", multiplier
+            self.info_set("当前阶段", "点击战斗开始")
+            menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+            frame = self.capture_frame()
+            menu = self._ocr_text(frame, name="PVP 提交前菜单", roi=menu_roi)
+            if "鲜血鸡尾酒" not in normalize_ocr_text(menu):
+                self._save_flow_diagnostic("pvp_battle_start_uncertain")
+                return "failed", multiplier
+            if not self._click_ocr_pattern_center(
+                [r"^(战斗开始|开始战斗)$"], "PVP 战斗开始", start_roi, after_sleep=2.0, frame=frame,
+            ):
+                self._click_screen_reference(*PVP_BATTLE_START_SCREEN_POINT, after_sleep=2.0)
+            state = self._wait_battle_start_or_ap_shortage(multiplier)
+            if state not in ("popup_stuck", "formation"):
+                return state, multiplier
+            if attempt or balance is None or self._allow_paid_cocktail():
+                break
+            if state == "formation" and not self._open_battle_menu():
+                break
+            if (self._confirm_free_ap_balance() != balance or not self._ensure_free_ap_enabled()
+                    or not self._ensure_multiplier(multiplier)):
+                break
+            self._select_max_battle_count()
+        self._save_flow_diagnostic("pvp_battle_start_uncertain")
+        return "failed", multiplier
 
     def _confirm_free_ap_balance(self) -> int | None:
         roi = self._screen_reference_roi_to_reference_roi(PVP_FREE_AP_BALANCE_SCREEN_ROI)
@@ -720,7 +756,9 @@ class PVPTask(BaseBD2Task):
 
     def _wait_battle_start_or_ap_shortage(self, multiplier: int) -> str:
         timeout = float(self.config.get("PVP 战斗开始等待秒数", 30.0))
-        deadline = monotonic() + max(0.0, timeout)
+        started = monotonic()
+        deadline = started + max(0.0, timeout)
+        previous, since = None, started
         frame = None
         while monotonic() <= deadline:
             frame = self.capture_frame()
@@ -735,11 +773,41 @@ class PVPTask(BaseBD2Task):
                     return "started"
 
                 ap_text = self._ocr_text(frame, name="PVP AP不足")
+                if self._matches_any(ap_text, [PVP_BATTLE_ONGOING_PATTERN]):
+                    return "started"
                 if self._matches_any(ap_text, [PVP_AP_SHORTAGE_PATTERN]):
                     self.info_set("PVP AP不足 OCR", ap_text)
                     if multiplier > 1:
                         return "ap_shortage"
                     return "ap_depleted"
+
+                result_hits = self._ocr_pattern_match_count(
+                    ap_text, self._pvp_result_patterns(),
+                )
+                if result_hits >= 4:
+                    return "started"
+                now = monotonic()
+                state = None
+                if now - started >= 3 and not self._allow_paid_cocktail():
+                    menu = self._ocr_text(
+                        frame, name="PVP 开战菜单复核",
+                        roi=self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI),
+                    )
+                    if "鲜血鸡尾酒" in normalize_ocr_text(menu):
+                        button = self._ocr_text(
+                            frame, name="PVP 开战按钮复核",
+                            roi=self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI),
+                        )
+                        if self._matches_any(button, [r"^(战斗开始|开始战斗)$"]):
+                            state = "popup_stuck"
+                    elif "自动战斗" in ap_text and self._formation_return_arrow(frame) is not None:
+                        state = "formation"
+                if state != previous:
+                    previous, since = state, now
+                elif state and now - since >= 1:
+                    return state
+            else:
+                previous = None
 
             self.sleep(0.5)
 
@@ -748,7 +816,7 @@ class PVPTask(BaseBD2Task):
                 frame, name="PVP 快速结算确认",
                 roi=self._screen_reference_roi_to_reference_roi(PVP_RESULT_SCREEN_ROI),
             )
-            if self._ocr_pattern_match_count(result, self._pvp_result_patterns(multiplier)) >= 4:
+            if self._ocr_pattern_match_count(result, self._pvp_result_patterns()) >= 4:
                 return "started"
         self.log_warning("镜中之战：开始后未确认战斗或结算，停止等待。")
         self._save_flow_diagnostic("pvp_battle_start_unconfirmed")
@@ -779,7 +847,7 @@ class PVPTask(BaseBD2Task):
         self.log_info("镜中之战：仅用免费鸡尾酒开关未能关闭，按当前状态继续战斗。")
         return False
 
-    def _skip_cocktail_battle(self, reason: str) -> str:
+    def _skip_cocktail_battle(self, reason: str, *, depleted: bool = False) -> str:
         """Cancel the automatic battle menu and confirm home before recording a skip."""
         self.info_set("当前阶段", "跳过并尝试返回主页")
         self.log_info(f"镜中之战：{reason}，跳过本次自动战斗。")
@@ -796,6 +864,8 @@ class PVPTask(BaseBD2Task):
             self._save_flow_diagnostic("pvp_skip_return_home_failed")
             return "home_recovery_failed"
         self.info_set("状态", f"{reason}，已跳过。")
+        self.info_set("PVP 跳过原因", reason)
+        self.info_set("PVP 鸡尾酒耗尽", depleted)
         return "free_ap_unavailable"
 
     def _leave_unstarted_battle(self) -> bool:
@@ -1038,7 +1108,7 @@ class PVPTask(BaseBD2Task):
         self.info_set("当前阶段", "等待战斗结算")
         result_timeout = self._result_wait_timeout(multiplier)
         result_found, result_text = self._wait_for_ocr_pattern_majority(
-            self._pvp_result_patterns(multiplier),
+            self._pvp_result_patterns(),
             min_matches=4,
             timeout=result_timeout,
             name="PVP 结算",
@@ -1075,15 +1145,13 @@ class PVPTask(BaseBD2Task):
             self.config.get("PVP 结算基准等待分钟", PVP_RESULT_BASE_MINUTES)
         )
         safe_multiplier = max(1, int(multiplier))
-        return base_minutes * 60.0 / safe_multiplier
+        return max(180.0, base_minutes * 60.0 / safe_multiplier)
 
-    def _pvp_result_patterns(self, multiplier: int) -> list[str]:
-        safe_multiplier = max(1, int(multiplier))
-        completed_count = max(1, round(40 / safe_multiplier))
+    def _pvp_result_patterns(self) -> list[str]:
         return [
             r"反复战斗结果",
             r"胜利分",
-            rf"已完成.*{completed_count}.*次.*战斗",
+            r"已完成\s*[1-9]\d*\s*次.*战斗",
             r"攻击成绩",
             r"积分变化",
             r"斗魂奖牌.*获得量",
@@ -1479,6 +1547,7 @@ class PVPTask(BaseBD2Task):
         extra_wait_patterns: list[tuple[str, tuple[int, int, int, int], str]] | None = None,
     ) -> tuple[bool, str]:
         end_at = monotonic() + max(0.0, timeout)
+        hard_end = monotonic() + self._result_wait_timeout(1) + 300
         last_text = ""
         while monotonic() <= end_at:
             frame = self.capture_frame()
@@ -1494,6 +1563,7 @@ class PVPTask(BaseBD2Task):
                 extra_text = self._ocr_text(frame, name=info_key, roi=extra_roi)
                 if self._matches_any(extra_text, [pattern]):
                     self.info_set(info_key, extra_text)
+                    end_at = min(hard_end, max(end_at, monotonic() + 90))
                     break
             self.sleep(interval)
 
@@ -1632,18 +1702,22 @@ class PVPTask(BaseBD2Task):
         name: str,
         roi: tuple[int, int, int, int] | None = None,
         after_sleep: float = 0.0,
+        *, frame=None,
     ) -> bool:
         """Click the center of a matching OCR box in the current frame."""
-        frame = self.capture_frame()
+        if frame is None:
+            frame = self.capture_frame()
         boxes = self._bd2_ocr_boxes(frame, name=name, roi=roi)
-        left, top, _ = self._roi_frame(frame, roi)
+        left, top, crop = self._roi_frame(frame, roi)
         frame_height, frame_width = frame.shape[:2]
         for box in boxes:
             label = str(getattr(box, "name", ""))
             if not self._matches_any(label, patterns):
                 continue
             local_point = self._ocr_box_center(box)
-            if local_point is None:
+            if local_point is None or not (
+                0 <= local_point[0] < crop.shape[1] and 0 <= local_point[1] < crop.shape[0]
+            ):
                 continue
             point = (left + local_point[0], top + local_point[1])
             self.info_set(

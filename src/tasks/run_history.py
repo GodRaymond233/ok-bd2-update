@@ -371,7 +371,7 @@ class RunHistoryStore:
         if task is None or not getattr(task, "name", None):
             return
         info = task_info_snapshot(task)
-        if info.get("PVP 结算休战"):
+        if info.get("PVP 结算休战") or info.get("PVP 跳过原因"):
             return
         finished = time.time() if finished is None else finished
         if started is None:
@@ -466,6 +466,8 @@ def set_default_store(store: RunHistoryStore | None) -> None:
 def record_finished_task(task, result):
     """Persist the business outcome and its schedule before optional navigation."""
     if not getattr(task, "name", None) or getattr(task, "_start_after_login", False):
+        return
+    if task_info_snapshot(task).get("PVP 跳过原因"):
         return
     from src.tasks import scheduler
 
