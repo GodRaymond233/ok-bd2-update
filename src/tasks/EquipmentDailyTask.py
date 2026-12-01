@@ -6,6 +6,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
+from src.diagnostics.runtime import capture_failure_frame
 from src.icons import TaskIcon
 from src.tasks import run_history
 from src.tasks.BaseBD2Task import TEMPLATE_DIR, BaseBD2Task
@@ -14,13 +15,14 @@ from src.tasks.equipment_daily import (
     DISMANTLE_GRADE_FILES,
     DISMANTLE_SKIPPED,
     DISMANTLE_STEP,
+    DISMANTLE_TARGET_GRADES,
     EQUIPMENT_DAILY_NAME,
     EQUIPMENT_DAILY_OWNER,
     FILTER_BUTTON_POINT,
     GRID_CELL_SIZE,
     GRID_COLUMNS,
     MAX_REFINABLE_SCORE,
-    REFINE_BALANCE_BOUNDS,
+    REFINE_BALANCE_LAYOUTS,
     REFINE_MODE_KEY,
     REFINE_MODE_OPTIONS,
     REFINE_MODE_RANDOM,
@@ -34,7 +36,6 @@ from src.tasks.equipment_daily import (
     RefinementConflict,
     dismantle_check_point,
     dismantle_grade_points,
-    dismantle_selection_matches,
     equipment_daily_cycle,
     grid_blank_rows,
     refinement_value,
@@ -44,12 +45,16 @@ from src.utils import task_vision
 from src.utils.image_utils import read_template_image
 from src.utils.vision_models import TemplateSpec
 
+# 分解弹窗的品质与选择不符时的重选次数与额外等待：列表回弹需要时间，
+# 每次失败后多等一会儿再点，越往后越久。
+DISMANTLE_SETTLE_WAITS = (0.5, 2.0, 4.0)
+
 
 class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = EQUIPMENT_DAILY_NAME
-        self.description = "从背包底部找一件可分解的非 UR 装备，有则分解，再精炼一次。"
+        self.description = "从背包底部找一件可分解的 N 或 R 级装备，有则分解，再精炼一次。"
         self.icon = TaskIcon.TILES
         self.group_name = "日常/周常"
         self.group_icon = TaskIcon.CALENDAR
@@ -77,10 +82,18 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         frame = self.capture_frame()
         boxes = self.ocr(frame=frame, threshold=0.55, target_height=1080, log=False)
         self.info_set("装备页面 OCR", " ".join(box.name for box in boxes))
-        return EquipmentScreen(frame, boxes)
+        screen = EquipmentScreen(frame, boxes)
+        if (screen.inventory is not None and screen.selected_items is not None
+                and not screen.selection_page):
+            prompt = self.ocr(
+                x=0.34, y=0.89, to_x=0.55, to_y=0.945,
+                frame=frame, threshold=0.55, name="装备选择页提示复核",
+            )
+            screen = EquipmentScreen(frame, [*boxes, *prompt])
+        return screen
 
-    def _grade_points(self, frame):
-        return dismantle_grade_points(frame, self._grade_templates)
+    def _grade_points(self, frame, grades=None):
+        return dismantle_grade_points(frame, self._grade_templates, grades)
 
     def _wait_equipment(self, predicate, timeout=8.0):
         deadline = monotonic() + timeout
@@ -237,17 +250,32 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             previous = current
         return None
 
-    def _scan_selection_tab(self, screen, inventory):
-        """Select the first eligible card, or skip after confirming the top of the list."""
+    def _scan_selection_tab(self, screen, inventory, settle=0.0):
+        """Select an eligible card, or skip after confirming the top of the list.
+
+        ``settle`` 是滚到底之后再等列表回弹结束的秒数；重选时逐次加长。
+        选中的品质由分解弹窗里的奖励文字复核。
+        """
 
         def unselected_page(view):
             return view.selection_count == 0 and view.inventory == inventory
 
         if not unselected_page(screen):
             return None
+        # On the first pass the visible page may already have a suitable card.
+        # Retries start from the bottom so a mismatched card is not picked again immediately.
+        if settle == DISMANTLE_SETTLE_WAITS[0] or settle == 0:
+            picked = self._pick_visible_dismantle(screen, inventory)
+            if picked is not False:
+                return picked
         screen = self._scroll_to_bottom(screen, unselected_page)
         if screen is None:
             return None
+        if settle > 0:
+            self.sleep(settle)
+            screen = self._read_equipment()
+            if not unselected_page(screen):
+                return None
         rows = (inventory[1] + GRID_COLUMNS - 1) // GRID_COLUMNS
         max_scrolls = rows * 4
         stable_scrolls = 0
@@ -256,39 +284,58 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             candidate_frame = screen.frame
             grid = self._grid_sample(candidate_frame)
             saw_equipment = saw_equipment or not all(grid_blank_rows(candidate_frame))
-            for target in self._grade_points(candidate_frame):
-                fresh = self._read_equipment()
-                if (not unselected_page(fresh)
-                        or float(np.abs(self._grid_sample(fresh.frame) - grid).mean()) >= 0.7
-                        or target not in self._grade_points(fresh.frame)):
-                    return None
-                self.operate_click(*target, name="选择一件非 UR 装备", after_sleep=0.45)
-                selected = self._wait_equipment(
-                    lambda view: view.inventory == inventory and view.selection_count == 1,
-                    timeout=2.5,
-                )
-                if selected is not None:
-                    if dismantle_selection_matches(fresh.frame, selected.frame, target):
-                        return selected
-                    self._leave_selection_page(selected)
-                    return None
-                screen = self._read_equipment()
-                if (
-                    not unselected_page(screen)
-                    or float(np.abs(self._grid_sample(screen.frame) - grid).mean()) >= 0.7
-                ):
-                    return None
+            picked = self._pick_visible_dismantle(screen, inventory)
+            if picked is not False:
+                return picked
             if saw_equipment and stable_scrolls >= 2:
                 return DISMANTLE_SKIPPED
             if scrolls == max_scrolls:
                 break
-            self.scroll_client((0.70, 0.62), 1, after_sleep=0.5)
+            self.scroll_client((0.70, 0.62), 1, after_sleep=0.5 + settle)
             screen = self._read_equipment()
             if not unselected_page(screen):
                 return None
             stable = float(np.abs(self._grid_sample(screen.frame) - grid).mean()) < 0.7
             stable_scrolls = stable_scrolls + 1 if stable else 0
         return None
+
+    def _pick_visible_dismantle(self, screen, inventory):
+        """Return the selection, False for no match, or None if the page became uncertain."""
+        grid = self._grid_sample(screen.frame)
+        for grade in DISMANTLE_TARGET_GRADES:
+            for target in self._grade_points(screen.frame, (grade,)):
+                fresh = self._read_equipment()
+                if (fresh.selection_count != 0 or fresh.inventory != inventory
+                        or float(np.abs(self._grid_sample(fresh.frame) - grid).mean()) >= 0.7
+                        or target not in self._grade_points(fresh.frame, (grade,))):
+                    return None
+                self.operate_click(*target, name=f"选择一件 {grade} 级装备", after_sleep=0.45)
+                selected = self._wait_equipment(
+                    lambda view: view.inventory == inventory and view.selection_count == 1,
+                    timeout=2.5,
+                )
+                if selected is not None:
+                    return selected, grade
+                after = self._read_equipment()
+                if (after.selection_count != 0 or after.inventory != inventory
+                        or float(np.abs(self._grid_sample(after.frame) - grid).mean()) >= 0.7):
+                    self._record_selection_failure(fresh, after, target)
+                    return None
+        return False
+
+    def _record_selection_failure(self, before, after, target):
+        grades = [
+            grade for grade, source in self._grade_templates.items()
+            if target in dismantle_grade_points(before.frame, {grade: source})
+        ]
+        evidence = {
+            "目标品质": "/".join(grades), "目标位置": target, "已选件数": after.selection_count,
+        }
+        self.info_set(DISMANTLE_STEP, f"选中装备复核失败，{evidence}")
+        capture_failure_frame(
+            self, "dismantle_before_selection", before.frame, recognition=evidence,
+        )
+        capture_failure_frame(self, "dismantle_after_selection", after.frame, recognition=evidence)
 
     def _record_step(self, step, cycle, state, evidence=None, *, attempt=None):
         if attempt is not None:
@@ -351,41 +398,72 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         before = inventory.inventory
         if before[0] == 0:
             return DISMANTLE_SKIPPED
-        if any(template is None for template in self._grade_templates.values()):
+        if any(self._grade_templates.get(grade) is None for grade in DISMANTLE_TARGET_GRADES):
             self.info_set(DISMANTLE_STEP, "缺少装备品质识别素材")
             return False
-        selecting = self._enter_dismantle_selection(inventory)
-        if selecting is None or selecting.inventory != before:
-            return False
-        selected = self._scan_selection_tab(selecting, before)
-        if selected is DISMANTLE_SKIPPED:
-            return DISMANTLE_SKIPPED
-        if selected is None or selected.inventory != before:
-            return False
-        dialog = self._open_dismantle_dialog(selected, before)
-        if dialog is None or dialog.dismantle_dialog[0] != 1 or equipment_daily_cycle() != cycle:
+        screen = inventory
+        for settle in DISMANTLE_SETTLE_WAITS:
+            selecting = self._enter_dismantle_selection(screen)
+            if selecting is None or selecting.inventory != before:
+                return False
+            selection = self._scan_selection_tab(selecting, before, settle)
+            if selection is DISMANTLE_SKIPPED:
+                return DISMANTLE_SKIPPED
+            if selection is None:
+                return False
+            selected, grade = selection
+            if selected.inventory != before:
+                return False
+            dialog = self._open_dismantle_dialog(selected, before)
+            if dialog is None:
+                return False
+            count, confirm, cancel, reward_grade = dialog.dismantle_reward
+            if count != 1 or equipment_daily_cycle() != cycle:
+                return False
+            if reward_grade == grade:
+                break
+            self.info_set(DISMANTLE_STEP, f"弹窗奖励无法确认 {grade} 级装备，取消后重选")
+            capture_failure_frame(self, "dismantle_after_selection", selected.frame)
+            capture_failure_frame(self, "dismantle_reward_mismatch", dialog.frame)
+            self.operate_click(*cancel, name="取消品质未确认的分解", after_sleep=0.8)
+            screen = self._read_equipment()
+            if screen is None:
+                return False
+            if screen.selection_page is not None:
+                screen = self._leave_selection_page(screen)
+                if screen is None:
+                    return False
+        else:
+            self.info_set(DISMANTLE_STEP, "分解弹窗未能核对装备品质，已停止")
             return False
         self._record_step(
             DISMANTLE_STEP, cycle, "pending", {"inventory": list(before)}, attempt=attempt
         )
-        self.operate_click(*dialog.dismantle_dialog[1], name="分解一件装备", after_sleep=0.8)
+        self.operate_click(*confirm, name="分解一件装备", after_sleep=0.8)
         expected = (before[0] - 1, before[1])
         return self._close_dismantle_result(expected_inventory=expected) is not None
 
     def _open_dismantle_dialog(self, selected, before):
         screen = selected
-        for attempt in range(2):
+        for _ in range(2):
             check = dismantle_check_point(screen.frame)
             if check is None:
-                return None
+                break
             self.operate_click(*check, name="核对分解选择", after_sleep=0.5)
             dialog = self._wait_equipment(lambda view: view.dismantle_dialog is not None)
             if dialog is not None:
                 return dialog
-            if attempt == 0:
-                screen = self._read_equipment()
-                if screen.inventory != before or screen.selection_count != 1:
-                    return None
+            screen = self._read_equipment()
+            if screen.dismantle_dialog is not None:
+                return screen
+            if screen.inventory != before or screen.selection_count != 1:
+                break
+        evidence = {"已选件数": screen.selection_count, "库存": screen.inventory}
+        self.info_set(DISMANTLE_STEP, f"分解核对弹窗未确认，{evidence}")
+        capture_failure_frame(self, "dismantle_selected", selected.frame, recognition=evidence)
+        capture_failure_frame(
+            self, "dismantle_dialog_unconfirmed", screen.frame, recognition=evidence,
+        )
         return None
 
     def _enter_dismantle_selection(self, inventory):
@@ -439,6 +517,11 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             inventory = self._leave_selection_page(inventory)
             if inventory is None:
                 return False
+            if not inventory.equipment_grid_visible:
+                inventory = self._open_inventory()
+                if inventory is None:
+                    self.info_set(REFINE_STEP, "退出选择页后未能重新打开装备背包")
+                    return False
         under_17_only = self.config.get(REFINE_MODE_KEY) == REFINE_MODE_UNDER_17
         max_score = 17 if under_17_only else MAX_REFINABLE_SCORE
         if not self._apply_refinement_filter(inventory, under_17_only):
@@ -597,17 +680,20 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             nonlocal matching_frames
             balances = screen.refine_balances
             if balances is None and screen.refinement_page:
-                left, top, right, bottom = REFINE_BALANCE_BOUNDS
-                boxes = self.ocr(
-                    x=left,
-                    y=top,
-                    to_x=right,
-                    to_y=bottom,
-                    frame=screen.frame,
-                    threshold=0.55,
-                    name="精炼扣款余额复核",
-                )
-                balances = EquipmentScreen(screen.frame, boxes).refine_currency_amounts()
+                # 全屏 OCR 读不到时只放大余额条重读：右上角、顶部中间两套布局都试。
+                for powder_bounds, gold_bounds in REFINE_BALANCE_LAYOUTS:
+                    boxes = self.ocr(
+                        x=min(powder_bounds[0], gold_bounds[0]),
+                        y=min(powder_bounds[1], gold_bounds[1]),
+                        to_x=max(powder_bounds[2], gold_bounds[2]),
+                        to_y=max(powder_bounds[3], gold_bounds[3]),
+                        frame=screen.frame,
+                        threshold=0.55,
+                        name="精炼扣款余额复核",
+                    )
+                    balances = EquipmentScreen(screen.frame, boxes).refine_currency_amounts()
+                    if balances is not None:
+                        break
             matching_frames = matching_frames + 1 if balances == expected else 0
             return matching_frames >= 2
 
@@ -694,7 +780,7 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             record = records[step]
             dismantle = records[DISMANTLE_STEP]
             if step == REFINE_STEP and (
-                dismantle.get("state") != "done"
+                dismantle.get("state") not in {"done", "deferred"}
                 or dismantle.get("scope") != record["scope"]
                 or dismantle["evidence"].get("attempt") != record["evidence"].get("attempt")
             ):
@@ -717,27 +803,39 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         only_incomplete = bool(self.config.get("_仅执行未完成步骤", False))
         # Keep a partially completed attempt together. A full run requested again
         # after completion must start a distinct attempt, even in the same cycle.
-        if DISMANTLE_STEP in completed and (not both_done or only_incomplete or recovered):
+        dismantle = records[DISMANTLE_STEP]
+        if dismantle.get("scope") == cycle and dismantle.get("state") == "deferred":
+            attempt = dismantle["evidence"]["attempt"]
+        elif DISMANTLE_STEP in completed and (not both_done or only_incomplete or recovered):
             attempt = completed[DISMANTLE_STEP]
         else:
             attempt = uuid4().hex
 
+        deferred = False
         for step, perform in steps:
             if step in completed and completed[step] == attempt:
                 skipped = records[step]["evidence"].get("skipped") == "no_eligible_equipment"
                 status = "已确认完成" if recovered or not both_done else "本日已完成"
-                self.info_set(step, "没有可分解的非 UR 装备，已跳过" if skipped else status)
+                self.info_set(step, "没有可分解的 N 或 R 级装备，已跳过" if skipped else status)
                 continue
             self.info_set("状态", f"装备日常：{step}")
             inventory = self._open_inventory()
             outcome = perform(inventory, cycle, attempt) if inventory is not None else False
             if not outcome:
-                return self._fail(f"未能确认{step}")
+                if (step == DISMANTLE_STEP and inventory is not None
+                        and store.stage(EQUIPMENT_DAILY_OWNER, step).get("state") != "pending"):
+                    fresh = self._read_equipment()
+                    if fresh.selection_count == 0 and fresh.inventory == inventory.inventory:
+                        self._record_step(step, cycle, "deferred", attempt=attempt)
+                        self.info_set(step, "已确认未选中装备，分解待重试")
+                        deferred = True
+                        continue
+                return self._fail(("分解待重试，" if deferred else "") + f"未能确认{step}")
             if outcome is DISMANTLE_SKIPPED:
                 self._record_step(
                     step, cycle, "done", {"skipped": "no_eligible_equipment"}, attempt=attempt
                 )
-                self.info_set(step, "没有可分解的非 UR 装备，已跳过")
+                self.info_set(step, "没有可分解的 N 或 R 级装备，已跳过")
                 continue
             if outcome is REFINE_SKIPPED:
                 self._record_step(
@@ -750,6 +848,9 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             self._record_step(step, cycle, "done", evidence, attempt=attempt)
             self.info_set(step, "已确认完成")
         self._leave_equipment()
+        if deferred:
+            self.info_set("状态", "装备日常：精炼已处理，分解待重试")
+            return False
         self.info_set("状态", f"{self.name}完成。")
         self.log_completion("装备日常：分解和精炼流程已结束。")
         return True

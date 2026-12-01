@@ -1,9 +1,9 @@
 {
-  "version": "0.3.7",
-  "sha256": "e6d3617e0368f25477525620591d82b9af45594b7e1932cb8af8b2fea894b48a",
-  "source_sha256": "74b521126c1e09c06b8752b88c714ef0e0bc0dc89ead1f72c48e1501a3ee2f96",
+  "version": "0.3.8",
+  "sha256": "5710f7f0d0c4bc6808aa6c73cc37cf7ed931e239cfe0219c228c1fd9ab3e5635",
+  "source_sha256": "1e77a4122c6b01f69f4853114211bd864de722a2145fc78b85effd5df47100ed",
   "urls": [
-    "https://cnb.cool/GodRaymond233/ok-bd2-update/-/releases/download/v2.2.1/ok-bd2-shell-0.3.7-win-x64.zip",
-    "https://github.com/GodRaymond233/ok-bd2/releases/download/desktop-shell-0.3.7/ok-bd2-shell-0.3.7-win-x64.zip"
+    "https://cnb.cool/GodRaymond233/ok-bd2-update/-/releases/download/v2.2.4/ok-bd2-shell-0.3.8-win-x64.zip",
+    "https://github.com/GodRaymond233/ok-bd2/releases/download/desktop-shell-0.3.8/ok-bd2-shell-0.3.8-win-x64.zip"
   ]
 }
