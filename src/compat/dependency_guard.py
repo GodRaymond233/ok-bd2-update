@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from src.desktop.backups import installed_base
+from src.compat.backups import installed_base
 
 LOG_NAME = "dependency_guard.log"
 OCR_BUNDLE_DIR = "ocr_bundle"
@@ -35,6 +35,8 @@ class OcrComponentError(RuntimeError):
 
 # 核心模块 -> pip 发行包。覆盖捕获/OCR/UI 主链路上没有替代路径、损坏即裸崩的包。
 CORE_MODULE_PACKAGES = {
+    "PySide6": "ok-pyside-minimal",
+    "shiboken6": "shiboken6",
     "win32con": "pywin32",
     "win32api": "pywin32",
     "win32ui": "pywin32",
@@ -43,23 +45,10 @@ CORE_MODULE_PACKAGES = {
     "onnxocr": "onnxocr-ppocrv6",
 }
 
-# Electron 的自动化核心只需要本机接口栈。
-UI_MODULE_PACKAGES = {
-    "service": {"fastapi": "fastapi", "uvicorn": "uvicorn", "wsproto": "wsproto"},
-}
-
-
-def core_module_packages() -> dict[str, str]:
-    """Core modules for the UI mode selected before startup (see src.ui_mode)."""
-    from src.ui_mode import ui_mode
-
-    packages = dict(CORE_MODULE_PACKAGES)
-    packages.update(UI_MODULE_PACKAGES[ui_mode()])
-    return packages
-
 # 依次尝试的 --index-url；None 表示不指定，走用户本机 pip 配置（含官方源）。
 PIP_INDEX_FALLBACK: tuple[str | None, ...] = (
     "https://mirrors.aliyun.com/pypi/simple/",
+    "https://mirrors.cloud.tencent.com/pypi/simple/",
     None,
 )
 
@@ -97,7 +86,7 @@ def find_missing_modules() -> list[str]:
             sys.path.remove(str(bundle))
         sys.path.insert(0, str(bundle))
     missing = []
-    for module_name in core_module_packages():
+    for module_name in CORE_MODULE_PACKAGES:
         try:
             spec = importlib.util.find_spec(module_name)
             if spec is None or (module_name == "onnxocr" and not spec.origin):
@@ -201,27 +190,32 @@ def _notify(text: str, *, error: bool = False) -> None:
 def _missing_packages(missing_modules: list[str]) -> dict[str, list[str]]:
     packages: dict[str, list[str]] = {}
     for module_name in missing_modules:
-        packages.setdefault(core_module_packages()[module_name], []).append(module_name)
+        packages.setdefault(CORE_MODULE_PACKAGES[module_name], []).append(module_name)
     return packages
 
 
-def ensure_core_dependencies() -> None:
-    """损坏即强制重装并以弹窗收尾（退出码 0=已修复请重启，1=需人工处理）。"""
+def ensure_core_dependencies(*, interactive=True) -> None:
+    """Repair locked dependencies; unattended launches record a required restart as failure."""
     missing_modules = find_missing_modules()
     if not missing_modules:
         return
     _log(f"missing modules: {', '.join(missing_modules)}")
 
     locked = read_locked_versions()
+
+    def finish(message, *, repaired=False):
+        if not interactive:
+            raise RuntimeError(message)
+        _notify(message, error=not repaired)
+        raise SystemExit(0 if repaired else 1)
+
     if not locked:
-        _notify(
+        finish(
             "检测到核心依赖缺失（"
             + ", ".join(missing_modules)
             + "），但未能从 requirements.txt 读取到锁定版本，无法自动修复。\n"
             "请重新安装 ok-bd2，或把启动器日志发给维护者。",
-            error=True,
         )
-        raise SystemExit(1)
 
     results: dict[str, bool] = {}
     for package, _modules in _missing_packages(missing_modules).items():
@@ -236,12 +230,11 @@ def ensure_core_dependencies() -> None:
     repaired = [pkg for pkg, ok_flag in results.items() if ok_flag]
     if repaired and not still_missing:
         _log(f"repaired packages: {', '.join(repaired)}; restart required")
-        _notify(
+        finish(
             "检测到损坏的依赖（"
             + ", ".join(missing_modules)
-            + "）并已自动修复。\n请重新启动 ok-bd2。"
+            + "）并已自动修复。\n请重新启动 ok-bd2。", repaired=True,
         )
-        raise SystemExit(0)
 
     manual_lines = [
         f"检测到无法自动修复的核心依赖缺失：{', '.join(still_missing or missing_modules)}。",
@@ -251,5 +244,4 @@ def ensure_core_dependencies() -> None:
         "或重新安装 ok-bd2；仍失败请把 logs 与启动器日志发给维护者。",
     ]
     _log(f"repair incomplete: results={results}, still_missing={still_missing}")
-    _notify("\n".join(manual_lines), error=True)
-    raise SystemExit(1)
+    finish("\n".join(manual_lines))

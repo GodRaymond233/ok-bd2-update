@@ -7,11 +7,18 @@ from functools import wraps
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from src.game_path import get_launch_game_id, get_launcher_exe_names
+from src.game_path import (
+    LaunchClientError,
+    default_launch_client,
+    get_launch_game_id,
+    get_launcher_exe_names,
+)
 
 _PATCH_MARKER = "_ok_bd2_starter_uri_enabled"
 LAUNCH_MODE = "游戏启动方式"
 LAUNCH_TARGET = "自定义游戏启动目标"
+LAUNCH_CLIENT = "启动客户端版本"
+SHOW_CLIENT_SWITCH = "在顶部栏显示客户端切换"
 STARTER = "Neowiz Starter"
 ATTACH = "仅连接已运行的游戏"
 CUSTOM = "自定义启动目标"
@@ -31,18 +38,43 @@ def start_with_launch_mode(controller, module, original, *args, **kwargs):
     options = module.og.global_config.get_config("Basic Options")
     mode = options.get(LAUNCH_MODE, STARTER)
     if mode == STARTER:
-        return original(controller, *args, **kwargs)
+        try:
+            device = module.og.device_manager.get_preferred_device()
+            if device and device.get("device") == "windows" and not device.get("connected"):
+                choice = options.get(LAUNCH_CLIENT)
+                get_launch_game_id(choice=choice if choice is not None else default_launch_client())
+            return original(controller, *args, **kwargs)
+        except LaunchClientError as error:
+            module.communicate.starting_emulator.emit(True, str(error), 0)
+            return False
     if mode not in (ATTACH, CUSTOM):
         raise ValueError("未知的游戏启动方式")
     device = module.og.device_manager.get_preferred_device()
     if device and device.get("device") != "windows":
         module.communicate.starting_emulator.emit(True, "请先选择 PC 游戏窗口", 0)
         return False
-    if not device or not device.get("connected"):
+    manager = module.og.device_manager
+    child_session = manager.uses_child_session()
+    if child_session:
+        client = manager.child_session_client()
+        if client.try_call("ping") is None:
+            module.communicate.child_session_connect.emit()
+            module.communicate.starting_emulator.emit(False, None, int(controller.start_timeout))
+            if not client.wait_until_reachable(
+                controller.start_timeout, controller.exit_event, controller._cancelled,
+            ):
+                module.communicate.starting_emulator.emit(True, "请先在子会话页完成连接", 0)
+                return False
+        manager.do_refresh(True)
+        window = manager.hwnd_window
+        connected = bool(getattr(window, "is_child_session", False) and window.exists)
+    else:
+        connected = device and device.get("connected")
+    if not connected:
         if mode == ATTACH:
             module.communicate.starting_emulator.emit(True, "请先打开游戏，再连接游戏窗口", 0)
             return False
-        if not module.is_admin():
+        if not child_session and not module.is_admin():
             module.communicate.starting_emulator.emit(True, "请以管理员权限重新启动客户端", 0)
             module.communicate.restart_admin.emit()
             return False
@@ -51,11 +83,13 @@ def start_with_launch_mode(controller, module, original, *args, **kwargs):
             if controller._cancel_requested.is_set():
                 return False
             arguments = starter_launch_arguments(target)
-            if arguments:
+            if child_session:
+                client.call("launch", path=target, args=arguments or "")
+            elif arguments:
                 os.startfile(target, arguments=arguments)
             else:
                 os.startfile(target)
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, RuntimeError) as error:
             module.communicate.starting_emulator.emit(True, f"启动游戏失败：{error}", 0)
             return False
         if not controller._wait_until_started_window_stable():
@@ -66,9 +100,29 @@ def start_with_launch_mode(controller, module, original, *args, **kwargs):
     return ready
 
 
+def current_launch_choice() -> str:
+    from ok import og
+
+    options = og.global_config.get_config("Basic Options") if og.global_config is not None else {}
+    choice = options.get(LAUNCH_CLIENT)
+    if choice is None:
+        choice = default_launch_client()
+        options[LAUNCH_CLIENT] = choice
+    return choice
+
+
 def starter_launch_uri() -> str:
     """The URI used by the official Brown Dust 2 desktop shortcut for the installed build."""
-    return f"browndust2:games/{get_launch_game_id()}?usn=0"
+    return f"browndust2:games/{get_launch_game_id(choice=current_launch_choice())}?usn=0"
+
+
+def child_starter_arguments():
+    from ok import og
+
+    # The framework launches the configured Starter through the child agent directly.
+    if og.device_manager.uses_child_session():
+        return f'"{starter_launch_uri()}"'
+    return None
 
 
 def starter_launch_arguments(game_cmd: object, arguments: str | None = None) -> str | None:

@@ -7,8 +7,8 @@ and does not replace the license texts supplied with the specific versions used.
 
 | Project | Use in this project | License / notice | Source |
 |---|---|---|---|
-| ok-script 3.0.14 | Task framework, capture, input, OCR integration, update helpers | ok-script License: Apache License 2.0 as modified by Commons Clause and additional terms. The package's complete notice is preserved in `LICENSES/ok-script-3.0.14.txt`. | https://github.com/ok-oldking/ok-script |
-| ok-script Web runtime (copy) | `src/desktop/okweb` is a copy of the Web runtime of ok-script 2.0.6, which later versions removed; it serves the desktop client | `LICENSES/ok-script-2.0.6.txt` | https://github.com/ok-oldking/ok-script |
+| ok-script 3.0.17 | Task framework, capture, input, OCR integration, update helpers | ok-script License: Apache License 2.0 as modified by Commons Clause and additional terms. The package's complete notice is preserved in `LICENSES/ok-script-3.0.17.txt`. | https://github.com/ok-oldking/ok-script |
+| ok-pyside-minimal / PySide6 | Native Qt client and Qt for Python bindings | Preserve Qt and PySide license notices shipped with the distribution. | https://pypi.org/project/ok-pyside-minimal/ |
 | adbutils | ADB support through ok-script/device workflows | MIT | https://github.com/openatx/adbutils |
 | comtypes | Windows COM support | MIT | https://github.com/enthought/comtypes |
 | msvc-runtime | Installs Microsoft Visual C++ runtime DLLs beside the packaged Python runtime | Proprietary Microsoft redistributable components. The wheel includes the Visual Studio 2022 redistribution notice; release builds must preserve the package notice and comply with Microsoft's redistribution terms. | https://pypi.org/project/msvc-runtime/ |
@@ -42,8 +42,7 @@ corresponding upstream license and source references available.
 The packages above install additional dependencies. The exact transitive set can
 change with package versions. The commonly installed runtime dependencies include
 `requests` (Apache-2.0), `typing-extensions` (PSF-2.0), `mouse` (MIT), `pycaw`,
-`pyclipper` (MIT), `shapely` (BSD-3-Clause), `darkdetect` (BSD-3-Clause),
-`PySideSix-Frameless-Window` (LGPL-3.0), `openvino-telemetry` (Apache-2.0),
+`pyclipper` (MIT), `shapely` (BSD-3-Clause), `openvino-telemetry` (Apache-2.0),
 `certifi` (MPL-2.0), `charset-normalizer` (MIT), `idna` (BSD-3-Clause),
 `urllib3` (MIT), `packaging` (Apache-2.0 OR BSD-2-Clause), and `dulwich`
 (Apache-2.0 OR GPL-2.0-or-later, used by pyappify).
@@ -102,6 +101,23 @@ and `tower_altar_marker.png` are derived from the PC screenshots
 `event_reward_hand.png` is the YES-BD2 recognition template
 `recognition-assets/template-assets/event/reward_hand.png` from commit
 `0b58668ce715cd2f38233a9b4ab35563ea40937a` (GPL-3.0).
+
+## Optional 002 Voice Patch
+
+The opt-in manager downloads these unmodified release assets separately from the
+application and update payload. It checks pinned SHA-256 identities before deployment.
+Existing compatible BepInEx installations are retained. No third-party plugin DLL is
+included in this repository's application payload.
+
+- **BD2VoiceRestore 1.2.4**, Copyright (c) 2026 Haoo-7, MIT.
+  Source and release: https://github.com/Haoo-7/BD2VoiceRestore/tree/v1.2.4
+  License: `LICENSES/BD2VoiceRestore-1.2.4.txt`.
+- **BepInEx 5.4.23.3**, LGPL-2.1; the upstream release contains additional
+  dependencies with their own terms. The manager deploys the upstream x64 Mono
+  runtime files without changes and omits XML developer documentation.
+  Corresponding source: https://github.com/BepInEx/BepInEx/tree/v5.4.23.3
+  License: `LICENSES/BepInEx-5.4.23.3.txt`. Preserve upstream component notices
+  when redistributing the separately hosted runtime archive.
 
 ## Game And Platform Materials
 

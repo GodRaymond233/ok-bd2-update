@@ -133,6 +133,7 @@ from src.tasks.map_trade.navigator_constants import (
     WALK_MAP_OPEN_TIMEOUT,
     WALK_PATROL_EXPULSION_LIMIT,
     AreaMapContext,
+    MapPageDetection,
 )
 from src.tasks.map_trade.vision import normalize_text
 from src.utils.calibration import FHD_1080
@@ -1087,12 +1088,13 @@ class SandboxNavigationMixin:
             if current == target.key:
                 return NavigationResult(True, ScreenState.SANDBOX, f"已核实位于{target.title}")
             edge = (card.card_id, current, target.key)
-            if edge in WALK_LABEL_EDGES or edge in EVENT_WALK_EDGES:
+            # 已在无阵目标的中转图时，直接走登记的出口，避免传回脚下的阵。
+            approach = COLLECTION_CIRCLE_APPROACHES.get((card.card_id, target.key))
+            if (not returning_via_npc or current == approach) and (
+                edge in WALK_LABEL_EDGES or edge in EVENT_WALK_EDGES
+            ):
                 origin = next((item for item in card.targets if item.key == current), None)
-                if not returning_via_npc and origin is not None and (
-                    (card.card_id, origin.key, target.key) in WALK_LABEL_EDGES
-                    or (card.card_id, origin.key, target.key) in EVENT_WALK_EDGES
-                ):
+                if origin is not None:
                     walked = self._walk_to_collection_map(card, origin, target)
                     if walked.success:
                         return walked
@@ -1212,7 +1214,7 @@ class SandboxNavigationMixin:
         if not self.ensure_small_minimap():
             return None
         header = self._open_field_map()
-        if header is None or not self._close_field_map():
+        if header is None or not self._close_field_map(header):
             return None
         return header
 
@@ -1420,6 +1422,7 @@ class SandboxNavigationMixin:
         *,
         card_number: int | None = None,
         timeout: float | None = FIELD_MAP_CLOSE_TIMEOUT,
+        field_header: str | None = None,
     ) -> NavigationResult:
         """Close one strictly identified map page, then re-confirm the sandbox."""
 
@@ -1434,34 +1437,36 @@ class SandboxNavigationMixin:
                     False, self._screen_state_for_map_page_mode(detection.mode),
                     "关闭地图页面复核超时，未追加返回点击", map_page_mode=detection.mode,
                 )
-            if attempt == 0 and detection.mode not in expected_modes:
-                if (
-                    detection.mode == MapPageMode.UNKNOWN
-                    and self.classify(frame) == ScreenState.SANDBOX
-                ):
-                    if card_number is None:
-                        return self._wait_for_current_sandbox(
-                            timeout=max(0.0, end_at - monotonic()),
-                        )
-                    return self._wait_for_story_sandbox(
-                        int(card_number), timeout=max(0.0, end_at - monotonic()),
-                    )
-                return NavigationResult(
-                    False, self._screen_state_for_map_page_mode(detection.mode),
-                    "关闭前地图页面身份不符，未执行点击："
-                    f"observed={detection.mode.value}", map_page_mode=detection.mode,
-                )
             if detection.mode in expected_modes:
-                self._click_map_return(frame, detection.mode)
+                if detection.mode == MapPageMode.SANDBOX_LARGE_MAP:
+                    header = normalize_text(detection.header_text)
+                    if (field_header is not None and header != field_header) or (
+                        attempt and not self._known_story_map_title_in_text(header)
+                    ):
+                        return NavigationResult(
+                            False, ScreenState.SANDBOX_MAP, "返回前未确认原大地图地名",
+                        )
+                    field_header = header
+                observed = self._click_map_return(frame, detection)
+                if observed is not None and observed != ScreenState.SANDBOX:
+                    return NavigationResult(False, observed, "输入等待后未确认原地图返回按钮")
+            else:
+                observed = (self.classify(frame) if detection.mode == MapPageMode.UNKNOWN
+                            else self._screen_state_for_map_page_mode(detection.mode))
+                if observed != ScreenState.SANDBOX and not (
+                    attempt and observed in {ScreenState.LOADING, ScreenState.UNKNOWN}
+                ):
+                    return NavigationResult(False, observed, "关闭前地图页面身份不符",
+                                            map_page_mode=detection.mode)
             remaining = max(0.0, end_at - monotonic())
-            wait = min(2.0, remaining) if attempt == 0 else remaining
+            wait = min(2.0, remaining) if attempt == 0 and observed is None else remaining
             if card_number is None:
                 confirmed = self._wait_for_current_sandbox(timeout=wait)
             else:
                 confirmed = self._wait_for_story_sandbox(int(card_number), timeout=wait)
             if confirmed.success:
                 return NavigationResult(True, ScreenState.SANDBOX, "地图页面已关闭并稳定确认箱庭")
-            if monotonic() >= end_at:
+            if observed == ScreenState.SANDBOX or monotonic() >= end_at:
                 break
         return NavigationResult(
             False, confirmed.state,
@@ -1469,10 +1474,14 @@ class SandboxNavigationMixin:
             map_page_mode=detection.mode,
         )
 
-    def _click_map_return(self, frame: np.ndarray, mode: MapPageMode) -> None:
-        """由同帧地图身份选择返回控件。"""
+    def _click_map_return(
+        self, frame: np.ndarray, detection: MapPageDetection,
+    ) -> ScreenState | None:
+        """等待中若返回目标消失，交回实际页面状态供调用方确认。"""
+        mode = detection.mode
         back = self.vision.match(frame, AREA_MAP_BACK_TEMPLATE)
-        if self.vision.passes(back, AREA_MAP_BACK_TEMPLATE):
+        matched = self.vision.passes(back, AREA_MAP_BACK_TEMPLATE)
+        if matched:
             self._status(
                 "地图页面返回按钮",
                 (
@@ -1481,11 +1490,7 @@ class SandboxNavigationMixin:
                     f"zncc={back.zncc_score:.3f}"
                 ),
             )
-            self.vision.click_client(
-                back.center,
-                frame.shape,
-                after_sleep=SANDBOX_MAP_SETTLE_SECONDS,
-            )
+            relative = back.center[0] / frame.shape[1], back.center[1] / frame.shape[0]
         else:
             if mode == MapPageMode.SANDBOX_LARGE_MAP:
                 reference = SANDBOX_LARGE_MAP_RETURN_REFERENCE_POINT
@@ -1500,10 +1505,34 @@ class SandboxNavigationMixin:
                     f"标定点({reference[0]},{reference[1]})"
                 ),
             )
-            self.task.operate_click(
-                *relative,
-                after_sleep=SANDBOX_MAP_SETTLE_SECONDS,
-            )
+        if mode != MapPageMode.SANDBOX_LARGE_MAP:
+            self.task.operate_click(*relative, after_sleep=SANDBOX_MAP_SETTLE_SECONDS,
+                                    require_fresh_target=matched)
+            return None
+
+        header = normalize_text(detection.header_text)
+        rejected = None
+
+        def reread_back():
+            nonlocal rejected
+            fresh = self.vision.capture()
+            page = self._detect_map_page_mode(fresh)
+            if (page.mode == mode and self._known_story_map_title_in_text(header)
+                    and normalize_text(page.header_text) == header):
+                target = self.vision.match(fresh, AREA_MAP_BACK_TEMPLATE)
+                if self.vision.passes(target, AREA_MAP_BACK_TEMPLATE):
+                    return target.center[0] / fresh.shape[1], target.center[1] / fresh.shape[0]
+            rejected = (self.classify(fresh) if page.mode == MapPageMode.UNKNOWN
+                        else self._screen_state_for_map_page_mode(page.mode))
+            return None
+
+        try:
+            self.task.operate_click(*relative, after_sleep=SANDBOX_MAP_SETTLE_SECONDS,
+                                    require_fresh_target=True, retry_target=reread_back)
+        except InputTargetChanged:
+            if rejected is None:
+                raise
+        return rejected
 
     def return_teleport_map_to_sandbox(self, card_number: int) -> NavigationResult:
         """Close a confirmed teleport page and re-confirm the requested story sandbox."""
@@ -2304,6 +2333,14 @@ class SandboxNavigationMixin:
                         )
                         if reward is CartridgeSpecialPageResult.BLOCKED:
                             return NavigationResult(False, last_state, "卡带奖励弹窗关闭未确认")
+                        if reward in (CartridgeSpecialPageResult.STOP_DIALOG_CANCELLED,
+                                      CartridgeSpecialPageResult.BLOCKED_BG_RUNNING):
+                            return NavigationResult(False, last_state,
+                                                    "后台 PVP 仍在进行，停止本次卡带入场")
+                        if reward is CartridgeSpecialPageResult.REPEAT_RESULT_SEEN:
+                            self._wait_for_cartridge_home()
+                            return NavigationResult(False, last_state,
+                                                    "已转交主页收取战报，请重试卡带入场")
                         if reward is CartridgeSpecialPageResult.HANDLED:
                             continue
             if interval > 0:
@@ -2822,9 +2859,9 @@ class SandboxNavigationMixin:
                 )
             self.task.sleep(0.4)
 
-    def _close_field_map(self) -> bool:
+    def _close_field_map(self, header: str | None = None) -> bool:
         result = self._close_confirmed_map_page(
-            {MapPageMode.SANDBOX_LARGE_MAP}, timeout=FIELD_MAP_CLOSE_TIMEOUT,
+            {MapPageMode.SANDBOX_LARGE_MAP}, field_header=header, timeout=FIELD_MAP_CLOSE_TIMEOUT,
         )
         self._status("地图关闭复核", result.message)
         return result.success
@@ -2909,7 +2946,7 @@ class SandboxNavigationMixin:
                 header is not None
                 and tuple(self._target_keys_in_text(card, header)) == (target.key,)
             ):
-                if not self._close_field_map():
+                if not self._close_field_map(header):
                     return NavigationResult(
                         False, ScreenState.UNKNOWN, "到达后关闭地图及箱庭稳定确认失败",
                     )

@@ -10,7 +10,9 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from src.tasks.map_trade import event_card_art
+from src.interaction.BD2Interaction import retry_unsent_step
+from src.tasks.cartridge_collection import collection_labels, is_cartridge_collection
+from src.tasks.map_trade import character_row_badges, event_card_art
 from src.tasks.map_trade.card_status import (
     CardActionState,
     CollectionCardSelectionOutcome,
@@ -28,18 +30,11 @@ from src.tasks.map_trade.models import (
 )
 from src.tasks.map_trade.navigator_constants import (
     CHAPTER_HOME_TEMPLATES,
-    CHARACTER_BADGE_FIRST_X,
     CHARACTER_BADGE_MIN_MARGIN,
     CHARACTER_BADGE_MIN_SCORE,
-    CHARACTER_BADGE_SPACING,
     CHARACTER_BADGE_SPECS,
     CHARACTER_BADGE_WINDOW,
-    CHARACTER_BADGE_Y,
-    CHARACTER_CATEGORY_HIGHLIGHT_REGION,
-    CHARACTER_CATEGORY_POINT,
-    EVENT_CARD_SCAN_SECONDS,
-    EVENT_CATEGORY_HIGHLIGHT_REGION,
-    EVENT_CATEGORY_POINT,
+    EVENT_CARD_STATIC_BADGE,
     FIRST_CARD_CONFIRM_REGION,
     FIRST_CARD_INSERT_REGION,
     FIRST_CARD_SKIP_TEMPLATE,
@@ -48,13 +43,9 @@ from src.tasks.map_trade.navigator_constants import (
     PROBE_QUICK_SWITCH_SCROLL_AMOUNT,
     PROBE_QUICK_SWITCH_SCROLL_COUNT,
     PROBE_QUICK_SWITCH_SCROLL_INTERVAL_SECONDS,
-    PROBE_QUICK_SWITCH_SCROLL_POINT,
     PROBE_QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
     PROBE_STORY_BADGE_CONFIRM_SECONDS,
-    QUICK_SWITCH_CARTRIDGE_REGION,
-    QUICK_SWITCH_PAGE_KEYWORDS,
     QUICK_SWITCH_SCROLL_INTERVAL,
-    QUICK_SWITCH_SCROLL_POINT,
     QUICK_SWITCH_SCROLL_RESET_AMOUNT,
     QUICK_SWITCH_SCROLL_RESET_COUNT,
     QUICK_SWITCH_SCROLL_SCAN_STEPS,
@@ -97,9 +88,6 @@ from src.tasks.map_trade.navigator_constants import (
     STORY_BADGE_PIXEL_SCORE,
     STORY_BADGE_SPECS,
     STORY_BADGE_TEMPLATE_SCORE,
-    STORY_CATEGORY_HIGHLIGHT_MIN_RATIO,
-    STORY_CATEGORY_HIGHLIGHT_REGION,
-    STORY_CATEGORY_POINT,
     LocatedStoryCard,
     ProbedStoryCard,
     StoryBadgeCandidate,
@@ -107,7 +95,9 @@ from src.tasks.map_trade.navigator_constants import (
     StoryBadgeGrid,
 )
 from src.tasks.map_trade.vision import Vision, normalize_text
+from src.tasks.quick_switch_panel import QuickSwitchPanel
 from src.utils.calibration import FHD_1080
+from src.utils.cartridge_quick_switch import DEFAULT_ROW
 from src.utils.image_utils import stabilize_template_match
 
 # 从箱庭点击快速切换按钮的统一识别窗口与点击后停顿。
@@ -118,6 +108,7 @@ CARTRIDGE_SCROLL_OBSERVATIONS = 12
 CARTRIDGE_SCROLL_STABLE_DIFFERENCE = 1.5
 CARTRIDGE_SCROLL_MOVEMENT_DIFFERENCE = 2.0
 CARTRIDGE_SCROLL_POLL_SECONDS = 0.15
+CATEGORY_LABELS = {"story": "剧情游戏卡", "event": "角色游戏卡", "character": "角色游戏卡"}
 
 
 class StoryCardNavigationMixin:
@@ -170,81 +161,24 @@ class StoryCardNavigationMixin:
         frame, badge = confirmed
         return self._collection_observation(LocatedStoryCard(located.card, frame, badge))
 
+    def _quick_switch_panel(self):
+        return QuickSwitchPanel(self.task, self.vision)
+
+    def _observe_layout(self, frame, label=None):
+        layout = self._quick_switch_panel().observe(frame, label)
+        if layout and layout.selected:
+            self._panel_row = (frame.shape[:2], layout.row)
+        return layout
+
+    def _row(self, frame):
+        cached = getattr(self, "_panel_row", None)
+        if cached and frame is not None and cached[0] == frame.shape[:2]:
+            return cached[1]
+        return DEFAULT_ROW
+
     def _wait_for_quick_switch_page(self, timeout: float = 10.0) -> bool:
-        previous = getattr(self, "_quick_switch_read_deadline", None)
-        self._quick_switch_read_deadline = monotonic() + max(0.0, timeout)
-        try:
-            return self._wait_for_ocr_keywords(
-                QUICK_SWITCH_PAGE_KEYWORDS, timeout, "卡带选择页",
-            )
-        finally:
-            self._quick_switch_read_deadline = previous
+        return bool(self._quick_switch_panel().wait_page(timeout))
 
-    def _complete_quick_switch_labels(self, frame, text):
-        from src.utils.cartridge_quick_switch import (
-            BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
-            BATTLE_GAMEPLAY_CATEGORY_LABEL,
-            LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
-            LIFE_GAMEPLAY_CATEGORY_LABEL,
-        )
-
-        normalized = normalize_text(self.vision.simplify(text))
-        missing = [word for word in QUICK_SWITCH_PAGE_KEYWORDS
-                   if normalize_text(word) not in normalized]
-        if not missing or len(missing) > 2:
-            return text, ()
-        # Fixed label crops need the standard layout; a full menu read below
-        # independently validates nonstandard layouts before any category click.
-        if not Vision.evaluate_frame_geometry(frame).accepted:
-            return text, ()
-        regions = {
-            BATTLE_GAMEPLAY_CATEGORY_LABEL: BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
-            LIFE_GAMEPLAY_CATEGORY_LABEL: LIFE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
-        }
-        for category in ("story", "character", "event"):
-            label, _point, region = self._card_category(category)
-            regions[label] = region
-        if any(word not in regions for word in missing):
-            return text, ()
-        deadline = getattr(self, "_quick_switch_read_deadline", None)
-        if deadline is None:
-            deadline = monotonic() + 1.0
-        height, width = frame.shape[:2]
-        added = []
-        for word in missing:
-            region = regions[word]
-            left, top, right, bottom = region
-            padded = (max(0.0, left - 0.008), max(0.0, top - 0.008),
-                      min(1.0, right + 0.008), min(1.0, bottom + 0.008))
-            for scale in (1.0, 2.0):
-                if monotonic() >= deadline:
-                    break
-                boxes = self.vision.ocr_boxes(
-                    frame, f"卡带缺词复核-{word}", relative_roi=padded,
-                    target_height=0, ocr_scale=scale, minimum_threshold=0.8,
-                )
-                matches = [
-                    box for box in boxes
-                    if normalize_text(self.vision.simplify(str(box.name))) == normalize_text(word)
-                    and (center := self._ocr_box_center(box)) is not None
-                    and left <= center[0] / width <= right
-                    and top <= center[1] / height <= bottom
-                ]
-                if monotonic() >= deadline or len(matches) > 1:
-                    break
-                if len(matches) == 1:
-                    text += " " + word
-                    added.append(matches[0])
-                    break
-        remaining = [word for word in missing
-                     if normalize_text(word) not in normalize_text(self.vision.simplify(text))]
-        self._status("卡带分类复核", "完整" if not remaining else "缺失：" + "、".join(remaining))
-        if remaining and callable(getattr(self.vision, "record_rejection", None)):
-            self.vision.record_rejection(
-                frame, (0, round(height * 0.77), width, round(height * 0.85)),
-                "cartridge_labels_unconfirmed", missing=remaining, ocr=text,
-            )
-        return text, tuple(added)
 
     @staticmethod
     def _mild_aspect_geometry(geometry) -> bool:
@@ -274,30 +208,6 @@ class StoryCardNavigationMixin:
         self._status("快速切换布局", "比例异常且独立锚点不足，未允许点击")
         return geometry
 
-    def _quick_switch_menu_layout(self, frame, boxes) -> bool:
-        """Validate all seven labels as independent ordered anchors in this frame."""
-        geometry = Vision.evaluate_frame_geometry(frame)
-        if geometry.accepted:
-            return True
-        if not self._mild_aspect_geometry(geometry):
-            return False
-        centers = []
-        h, w = frame.shape[:2]
-        for label in QUICK_SWITCH_PAGE_KEYWORDS:
-            matches = [
-                self._ocr_box_center(box) for box in boxes
-                if normalize_text(self.vision.simplify(str(box.name))) == normalize_text(label)
-            ]
-            if len(matches) != 1 or matches[0] is None:
-                return False
-            centers.append(matches[0])
-        return (
-            all(0 < x < w and 0.77 <= y / h <= 0.85 for x, y in centers)
-            and all(a[0] < b[0] for a, b in zip(centers, centers[1:]))
-            and max(y for _, y in centers) - min(y for _, y in centers) <= h * 0.015
-            and all(0.04 <= (b[0] - a[0]) / w <= 0.16
-                    for a, b in zip(centers, centers[1:]))
-        )
 
     def _find_quick_switch_button(self, frame: np.ndarray) -> MatchResult | None:
         """Identify the translucent navigation icon independently of its brightness."""
@@ -341,6 +251,10 @@ class StoryCardNavigationMixin:
         return best if accepted else None
 
     def _click_quick_switch(self, timeout: float, after_sleep: float) -> bool:
+        self._panel_row = None
+        return retry_unsent_step(self.task, self._click_quick_switch_once, timeout, after_sleep)
+
+    def _click_quick_switch_once(self, timeout: float, after_sleep: float) -> bool:
         end_at = monotonic() + max(0.0, timeout)
         while monotonic() <= end_at:
             frame = self.vision.capture()
@@ -391,11 +305,8 @@ class StoryCardNavigationMixin:
         opened = self.task.open_cartridge_quick_switcher(
             ensure_home=self._wait_for_cartridge_home,
             click_quick_switch=lambda: self._click_quick_switch(
-                # 入口点击可能落在主页「返回战场」上（存在挂起会话时），
-                # 直接触发整图加载；快速切换按钮要在加载完成后的卡带
-                # 页面上才出现，搜索窗口按加载超时给足。
-                timeout=self._loading_timeout(),
-                after_sleep=QUICK_SWITCH_CLICK_AFTER_SLEEP,
+                # A recent cartridge can load a new field before showing its switch control.
+                timeout=self._loading_timeout(), after_sleep=QUICK_SWITCH_CLICK_AFTER_SLEEP,
             ),
             confirm_quick_switch_page=self._wait_for_quick_switch_page,
             entry_ready=self._recent_field_ready,
@@ -405,6 +316,7 @@ class StoryCardNavigationMixin:
                 False,
                 self.classify(),
                 "无法从主页打开快速切换卡带页面",
+                retryable=not bool(getattr(self.task, "info", {}).get("卡带跳过原因")),
             )
 
         if not self._ensure_cartridge_category(category):
@@ -416,101 +328,31 @@ class StoryCardNavigationMixin:
         return NavigationResult(True, ScreenState.CARD_MENU, "剧情游戏卡类别已确认")
 
     def _wait_for_cartridge_category(
-        self,
-        timeout: float = 3.0,
-        interval: float = 0.5,
-        *,
-        category: str = "story",
-        warn: bool = True,
-    ) -> bool:
-        label, _point, _region = self._card_category(category)
-        end_at = monotonic() + max(0.0, timeout)
-        while monotonic() <= end_at:
-            frame = self.vision.capture()
-            previous = getattr(self, "_quick_switch_read_deadline", None)
-            self._quick_switch_read_deadline = end_at
-            try:
-                confirmed = self._cartridge_category_confirmed(frame, category)
-            finally:
-                self._quick_switch_read_deadline = previous
-            if confirmed:
-                self._menu_confirmed = (monotonic(), category)
+        self, timeout=3.0, interval=0.5, *, category="story", warn=True,
+    ):
+        end = self.task._active_time(monotonic) + timeout
+        while True:
+            if self._cartridge_category_confirmed(self.vision.capture(), category):
                 return True
+            if self.task._active_time(monotonic) >= end:
+                return False
             self.task.sleep(interval)
-        if warn:
-            self.task.log_warning(
-                f"跑商：未确认{label}类别文字与高亮。"
-            )
-        return False
 
-    def _cartridge_category_confirmed(self, frame, category: str) -> bool:
-        label, _point, region = self._card_category(category)
-        if Vision.evaluate_frame_geometry(frame).accepted:
-            text = self.vision.simplify(self.vision.ocr_text(frame, f"{label}类别"))
-            text, _ = self._complete_quick_switch_labels(frame, text)
-        else:
-            boxes = self.vision.ocr_boxes(frame, f"{label}类别")
-            if not self._quick_switch_menu_layout(frame, boxes):
-                return False
-            text = self.vision.simplify(" ".join(str(box.name) for box in boxes))
-        ratio = self.vision.bright_neutral_ratio(frame, region)
-        self._status(f"{label}类别高亮", f"{ratio:.3f}")
-        return (
-            normalize_text(label) in normalize_text(text)
-            and ratio >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO
-        )
+    def _cartridge_category_confirmed(self, frame, category):
+        label = CATEGORY_LABELS[category]
+        layout = self._observe_layout(frame, label)
+        return self._quick_switch_panel().confirms(layout, label)
 
-    def _select_cartridge_category(self, category: str = "story") -> bool:
-        """Select on a fresh menu frame; retry once only while that menu remains."""
-        label, point, region = self._card_category(category)
-        self._menu_confirmed = None
-        self._status("导航状态", f"选择{label}")
-        for _attempt in range(2):
-            frame = self.vision.capture()
-            boxes = self.vision.ocr_boxes(frame, f"{label}类别")
-            if category != "story" and not Vision.evaluate_frame_geometry(frame).accepted:
-                self._status("卡带类别选择", "此类别的非标准槽位布局尚未验证")
-                return False
-            text = normalize_text(self.vision.simplify(" ".join(str(box.name) for box in boxes)))
-            text, extra = self._complete_quick_switch_labels(frame, text)
-            boxes = [*boxes, *extra]
-            text = normalize_text(self.vision.simplify(text))
-            if not self._quick_switch_menu_layout(frame, boxes):
-                self._status("卡带类别选择", "非标准布局尚未确认，未执行固定位置操作")
-                return False
-            if not all(normalize_text(word) in text for word in QUICK_SWITCH_PAGE_KEYWORDS):
-                self._status("卡带类别选择", "卡带页标签不完整，未点击类别")
-                return False
-            ratio = self.vision.bright_neutral_ratio(frame, region)
-            if ratio >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO:
-                self._menu_confirmed = (monotonic(), category)
-                return True
-            height, width = frame.shape[:2]
-            targets = [
-                center for box in boxes
-                if normalize_text(self.vision.simplify(str(box.name))) == normalize_text(label)
-                and (center := self._ocr_box_center(box)) is not None
-                and region[0] <= center[0] / width <= region[2]
-                and region[1] <= center[1] / height <= region[3]
-            ]
-            if len(targets) > 1:
-                self._status("卡带类别选择", "类别文字位置不唯一，未执行点击")
-                return False
-            if not targets and not Vision.evaluate_frame_geometry(frame).accepted:
-                self._status("卡带类别选择", "非标准布局缺少目标文字位置，未执行点击")
-                return False
-            # 合并OCR框不能定位单个标签；已确认完整菜单时使用本项目标定点。
-            target = (targets[0][0] / width, targets[0][1] / height) if targets else point
-            self.task.operate_click(*target, after_sleep=0.5)
-            if self._wait_for_cartridge_category(category=category, warn=False):
-                return True
-        self._status("卡带类别选择", f"两次点击后仍未确认{label}")
-        return False
+    def _select_cartridge_category(self, category="story"):
+        label = CATEGORY_LABELS[category]
+        panel = self._quick_switch_panel()
+        if not panel.select(label):
+            return False
+        return self._cartridge_category_confirmed(self.vision.capture(), category)
 
     def _ensure_cartridge_category(self, category: str) -> bool:
         if self._select_cartridge_category(category):
             return True
-        self._menu_confirmed = None
         # 类别页消失后只在连续确认箱庭时重开一次，不递归进入分类恢复。
         if not self._wait_for_current_sandbox().success:
             return False
@@ -522,15 +364,18 @@ class StoryCardNavigationMixin:
         return self._select_cartridge_category(category)
 
     def _scroll_cartridge_bar(
-        self, point, amount, *, count, interval, after_sleep, require_movement=True,
+        self, amount, *, count, interval, after_sleep, require_movement=True,
     ) -> bool:
         """Scroll without selecting a card, then confirm a stable selector."""
+
+        self._cartridge_bar_at_edge = False
 
         def sample(frame):
             height = frame.shape[0]
             # Restrict comparison to the badges and card faces, away from the
             # animated sandbox and completion icons below the cards.
-            band = frame[round(height * 0.855):round(height * 0.94), :, :3]
+            row = self._row(frame)
+            band = frame[round(height * row.offset(49)):round(height * row.offset(149)), :, :3]
             return cv2.resize(band, (480, 48)).astype(np.int16)
 
         before = self.vision.capture()
@@ -538,7 +383,8 @@ class StoryCardNavigationMixin:
         # scroll_client activates the window and positions the cursor itself.
         # Clicking this point can select the leftmost visible cartridge.
         self.task.scroll_client(
-            point, amount, count=count, interval=interval, after_sleep=after_sleep,
+            (43 / FHD_1080.width, self._row(before).offset(99)), amount,
+            count=count, interval=interval, after_sleep=after_sleep,
         )
         previous = None
         stable_hits = 0
@@ -561,6 +407,7 @@ class StoryCardNavigationMixin:
                     float(np.mean(np.abs(current - baseline)))
                     >= CARTRIDGE_SCROLL_MOVEMENT_DIFFERENCE
                 )
+                self._cartridge_bar_at_edge = not has_moved
                 self._status(
                     "卡带滚轮", "列表已稳定且发生位移" if has_moved else "列表已稳定但未位移",
                 )
@@ -582,7 +429,7 @@ class StoryCardNavigationMixin:
         try:
             geometry = assess(
                 frame,
-                required_relative_rois=(QUICK_SWITCH_CARTRIDGE_REGION,),
+                required_relative_rois=(self._row(frame).card_region,),
                 purpose="剧情角标",
             )
         except (AttributeError, TypeError, ValueError) as exc:
@@ -590,10 +437,7 @@ class StoryCardNavigationMixin:
             self._status("剧情角标几何", self._last_story_badge_geometry_reason)
             return False
         if not geometry.accepted and self._mild_aspect_geometry(geometry):
-            boxes = self.vision.ocr_boxes(frame, "剧情角标布局锚点")
-            if (self._quick_switch_menu_layout(frame, boxes)
-                    and self.vision.bright_neutral_ratio(frame, STORY_CATEGORY_HIGHLIGHT_REGION)
-                    >= STORY_CATEGORY_HIGHLIGHT_MIN_RATIO):
+            if self._cartridge_category_confirmed(frame, "story"):
                 geometry = replace(geometry, rejection_reasons=())
                 self._story_badge_requires_grid = True
         self._last_story_badge_geometry = geometry
@@ -669,7 +513,9 @@ class StoryCardNavigationMixin:
         peak_radius = max(2, round(5 * client_scale))
         cluster_radius = max(4, round(STORY_BADGE_CLUSTER_RADIUS * client_scale))
         candidates: list[StoryBadgeCandidate] = []
+        row = self._row(frame)
         for number, spec in STORY_BADGE_SPECS:
+            spec = replace(spec, relative_roi=row.card_region, candidate_center_roi=row.badge_band)
             matches = self._story_badge_template_candidates(
                 frame,
                 spec,
@@ -981,6 +827,7 @@ class StoryCardNavigationMixin:
             spec = specs_by_number[number]
             grid_spec = replace(
                 spec,
+                relative_roi=self._row(frame).card_region,
                 reference_scale=STORY_BADGE_GRID_REFERENCE_SCALE,
                 candidate_center_roi=None,
             )
@@ -1198,21 +1045,7 @@ class StoryCardNavigationMixin:
         if getattr(self, "_badge_category", "story") == "character":
             return self._find_character_badge(frame, target_number)
         if getattr(self, "_badge_category", "story") == "event":
-            check = event_card_art.find_card(frame, target_number)
-            self._status(
-                "活动卡带封面", check.reason or f"{target_number}: margin={check.margin:.3f}",
-            )
-            if check.result is None:
-                return None, check.reason
-            best = StoryBadgeCandidate(target_number, check.result)
-            runner = StoryBadgeCandidate(
-                check.competitor,
-                replace(
-                    check.result, score=check.result.score - check.margin,
-                    zncc_score=check.result.score - check.margin,
-                ),
-            )
-            return StoryBadgeDetection(best, runner, recovery_mode="event_cover"), ""
+            return self._find_event_badge(frame, target_number)
         detections = self._story_badge_detections(frame)
         detection, reason = self._find_story_badge_from_detections(
             frame,
@@ -1565,6 +1398,90 @@ class StoryCardNavigationMixin:
             )
         return detection, ""
 
+    def _bind_event_badge(self, event, number):
+        previous = self._event_badge_bindings.get(event)
+        duplicated = {key for key, value in self._event_badge_bindings.items()
+                      if key != event and value == number}
+        if event in self._event_binding_conflicts or duplicated or (
+            previous is not None and previous != number
+        ):
+            self._event_badge_bindings.pop(event, None)
+            self._event_binding_conflicts.update({event, *duplicated})
+            for other in duplicated:
+                self._event_badge_bindings.pop(other, None)
+            self._event_calibration_conflict = True
+            self._status("活动角标绑定", f"活动卡{event}角标冲突，停止遮挡身份确认")
+            return False
+        self._event_badge_bindings[event] = number
+        self._status("活动角标绑定", f"活动卡{event} → 角色角标{number}")
+        return True
+
+    def _calibrate_event_badge(self, frame, event, check):
+        badge = character_row_badges.rank_badges_at(
+            frame, check.result.center, self._row(frame),
+        )
+        if badge is None:
+            return
+        number = badge.best.number
+        self._bind_event_badge(event, number)
+        self._event_scan_calibration[event] = number
+        if number != EVENT_CARD_STATIC_BADGE[event]:
+            self._event_calibration_conflict = True
+
+    def _find_event_badge(self, frame, event):
+        row = self._row(frame)
+        check = event_card_art.find_card(frame, event, row, compact=True)
+        self._status("活动卡带封面", check.reason or f"{event}: margin={check.margin:.3f}")
+        if check.result is not None:
+            self._calibrate_event_badge(frame, event, check)
+            best = StoryBadgeCandidate(event, check.result)
+            runner = StoryBadgeCandidate(check.competitor, replace(
+                check.result, score=check.result.score - check.margin,
+                zncc_score=check.result.score - check.margin,
+            ))
+            return StoryBadgeDetection(best, runner, recovery_mode="event_cover"), ""
+        if not event_card_art.is_absent_reason(check.reason):
+            return None, check.reason
+
+        for other, cover in event_card_art.visible_cards(frame, row).items():
+            self._calibrate_event_badge(frame, other, cover)
+        badges = character_row_badges.badges_in_row(frame, row)
+        if badges is None:
+            return None, "角色栏角标竞争素材不完整，无法确认活动卡身份"
+        playing, uncertain = character_row_badges.playing_badges(frame, row, badges)
+        bound = self._event_badge_bindings.get(event)
+        expected = bound if bound is not None else EVENT_CARD_STATIC_BADGE[event]
+        candidates = [badge for badge in badges if badge.best.number == expected]
+        calibrated = (not self._event_calibration_conflict and any(
+            other != event and number == EVENT_CARD_STATIC_BADGE[other]
+            for other, number in self._event_scan_calibration.items()
+        ))
+        if (event not in self._event_binding_conflicts
+                and (bound is not None or calibrated)
+                and len(candidates) == 1 and len(playing) == 1 and not uncertain
+                and playing[0].best.number == expected):
+            found = candidates[0]
+            detection = replace(
+                found, best=replace(found.best, number=event),
+                recovery_mode="event_bound" if bound is not None else "event_static",
+                ocr_number=expected,
+            )
+            if self._story_card_target_visible(frame, detection):
+                self._status("活动卡带身份", f"{detection.recovery_mode}: {event} → {expected}")
+                return detection, ""
+
+        known_others = {number for other, number in self._event_badge_bindings.items()
+                        if other != event and other not in self._event_binding_conflicts}
+        if calibrated:
+            known_others.update(number for other, number in EVENT_CARD_STATIC_BADGE.items()
+                                if other != event)
+        unassigned = any(badge.best.number not in known_others
+                         and badge.best.number not in range(1, 8) for badge in playing)
+        if (candidates or uncertain or unassigned or self._event_calibration_conflict
+                or event in self._event_binding_conflicts):
+            return None, "活动卡遮挡身份未确认或角标校准冲突，保留卡带待核验"
+        return None, check.reason
+
     @staticmethod
     def _badge_identity_margins(detection: StoryBadgeDetection) -> tuple[float, ...]:
         """Return the ambiguity margins for every structural tier the badge passes."""
@@ -1641,6 +1558,7 @@ class StoryCardNavigationMixin:
         """Locate a confirmed card in its category's quick-switch row."""
 
         self._event_card_scan_absent = False
+        self._event_scan_calibration = {}
         if getattr(self, "_badge_category", "story") == "story":
             return self._locate_story_badge_in_viewport(
                 target_number,
@@ -1650,15 +1568,20 @@ class StoryCardNavigationMixin:
             scan_steps = QUICK_SWITCH_SCROLL_SCAN_STEPS
 
         last_reason = "未执行识别"
+        event_scan = getattr(self, "_badge_category", "story") == "event"
+        valid_absences = True
 
         def scan_current_page() -> tuple[np.ndarray, StoryBadgeDetection] | None:
-            nonlocal last_reason
+            nonlocal last_reason, valid_absences
             frame = self.vision.capture()
             detection, last_reason = self._find_story_badge(frame, target_number)
             if detection is None:
+                if event_scan and not event_card_art.is_absent_reason(last_reason):
+                    valid_absences = False
                 self._status("剧情角标", f"{target_number}: {last_reason}")
                 return None
             if not self._story_card_target_visible(frame, detection):
+                valid_absences = False
                 last_reason = "角标已命中，但卡带框架被客户区边缘截断"
                 self._status("卡带完成度", last_reason)
                 return None
@@ -1674,18 +1597,6 @@ class StoryCardNavigationMixin:
             )
             return frame, detection
 
-        if getattr(self, "_badge_category", "story") == "event":
-            # 只有扫描窗口内每一帧都是有效画面里的封面低分，才可能表示未持有。
-            self._event_card_scan_absent = True
-            end_at = monotonic() + EVENT_CARD_SCAN_SECONDS
-            while True:
-                found = scan_current_page()
-                if found is None and not event_card_art.is_absent_reason(last_reason):
-                    self._event_card_scan_absent = False
-                if found is not None or monotonic() >= end_at:
-                    return found
-                self.task.sleep(PROBE_STORY_BADGE_CONFIRM_SECONDS)
-
         found = scan_current_page()
         if found is not None:
             return found
@@ -1700,7 +1611,6 @@ class StoryCardNavigationMixin:
         # the user-calibrated upward wheel: cards move right, large to small.
         self._status("卡带滚轮", "向下复位到大编号端")
         if not self._scroll_cartridge_bar(
-            QUICK_SWITCH_SCROLL_POINT,
             QUICK_SWITCH_SCROLL_RESET_AMOUNT,
             count=QUICK_SWITCH_SCROLL_RESET_COUNT,
             interval=QUICK_SWITCH_SCROLL_INTERVAL,
@@ -1723,12 +1633,14 @@ class StoryCardNavigationMixin:
                 break
             self._status("卡带滚轮", f"向上扫描 {step + 1}/{steps}")
             if not self._scroll_cartridge_bar(
-                QUICK_SWITCH_SCROLL_POINT,
                 QUICK_SWITCH_SCROLL_UP_AMOUNT,
                 count=QUICK_SWITCH_SCROLL_UP_COUNT,
                 interval=QUICK_SWITCH_SCROLL_INTERVAL,
                 after_sleep=QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
             ):
+                self._event_card_scan_absent = (
+                    event_scan and valid_absences and getattr(self, "_cartridge_bar_at_edge", False)
+                )
                 return None
 
         self.task.log_warning(
@@ -1885,7 +1797,7 @@ class StoryCardNavigationMixin:
                 f"滚轮{amount:+d}×{count}；剩余{remaining - count}",
             )
             if not self._scroll_cartridge_bar(
-                QUICK_SWITCH_SCROLL_POINT, amount, count=count,
+                amount, count=count,
                 interval=QUICK_SWITCH_SCROLL_INTERVAL,
                 after_sleep=QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
                 require_movement=False,
@@ -1918,7 +1830,7 @@ class StoryCardNavigationMixin:
             count = min(batch_count, remaining)
             self._status("卡带窗口定位", f"编号排列不连续，局部扫描{amount:+d}×{count}")
             if not self._scroll_cartridge_bar(
-                QUICK_SWITCH_SCROLL_POINT, amount, count=count,
+                amount, count=count,
                 interval=QUICK_SWITCH_SCROLL_INTERVAL,
                 after_sleep=QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
                 require_movement=False,
@@ -2023,7 +1935,6 @@ class StoryCardNavigationMixin:
                 f"后续卡带滚动 {scrolled}/{scroll_limit}（本批{batch_count}次）",
             )
             if not self._scroll_cartridge_bar(
-                PROBE_QUICK_SWITCH_SCROLL_POINT,
                 PROBE_QUICK_SWITCH_SCROLL_AMOUNT,
                 count=batch_count,
                 interval=PROBE_QUICK_SWITCH_SCROLL_INTERVAL_SECONDS,
@@ -2090,24 +2001,12 @@ class StoryCardNavigationMixin:
             return True
         return False
 
-    def ensure_card_menu(self) -> NavigationResult:
-        state = self.classify()
-        if state == ScreenState.CARD_MENU:
-            return NavigationResult(True, state)
-        returned = self.return_home()
-        if not returned.success:
-            return returned
-        opened = self.task.open_cartridge_quick_switcher(
-            ensure_home=self._wait_for_cartridge_home,
-            click_quick_switch=lambda: self._click_quick_switch(
-                timeout=10.0,
-                after_sleep=1.0,
-            ),
-            confirm_quick_switch_page=self._wait_for_quick_switch_page,
-        )
-        if opened:
-            return NavigationResult(True, ScreenState.CARD_MENU)
-        return NavigationResult(False, self.classify(), "无法从主页打开快速切换卡带页面")
+
+    def _on_cartridge_shelf(self):
+        frame = self.vision.capture()
+        if frame is None or self._observe_layout(frame):
+            return False
+        return is_cartridge_collection(frame, collection_labels(self.task, frame), None)
 
     def _locate_story_card(
         self,
@@ -2118,7 +2017,10 @@ class StoryCardNavigationMixin:
             return NavigationResult(False, ScreenState.UNKNOWN, f"未知卡带：{card_id}")
         category = card.category
         self._badge_category = category
-        if self.classify() == ScreenState.CARD_MENU:
+        state = self.classify()
+        if state in (ScreenState.CARD_MENU, ScreenState.UNKNOWN) and self._on_cartridge_shelf():
+            return NavigationResult(False, state, "当前停留在游戏卡珍藏集", retryable=False)
+        if state == ScreenState.CARD_MENU:
             if not self._wait_for_quick_switch_page():
                 return NavigationResult(
                     False,
@@ -2131,7 +2033,7 @@ class StoryCardNavigationMixin:
                 return NavigationResult(
                     False,
                     ScreenState.CARD_MENU,
-                    "当前快速切换页未确认剧情游戏卡类别",
+                    f"未确认{CATEGORY_LABELS[category]}类别",
                 )
         else:
             returned = self.return_home()
@@ -2170,10 +2072,9 @@ class StoryCardNavigationMixin:
     def _event_card_confirmed_absent(self) -> bool:
         """Treat a missed event card as not held only on positive evidence.
 
-        Every scanned frame must be a valid quick-switch frame whose target
-        cover scored below the threshold, and the quick-switch page and the
-        event tab must still be confirmed after the scan; an invalid capture,
-        an ambiguous cover or a page that changed stays an ordinary failure.
+        Scan the character row from its high-number edge to its low-number edge.
+        Every frame must have a valid, unambiguous absent cover, and the category
+        must still be confirmed after the scan.
         """
         if not getattr(self, "_event_card_scan_absent", False):
             return False
@@ -2200,6 +2101,51 @@ class StoryCardNavigationMixin:
         return self._click_located_story_card(LocatedStoryCard(card, badge_frame, badge))
 
     def _click_located_story_card(self, located: LocatedStoryCard) -> NavigationResult:
+        if located.card.number in self._event_binding_conflicts and (
+            located.badge.recovery_mode == "event_static"
+        ):
+            return NavigationResult(
+                False, ScreenState.CARD_MENU, "活动卡进场身份已被拒绝", retryable=False,
+            )
+        result = self.click_confirmed_story_card(located)
+        if not result.success:
+            return result
+        card = located.card
+        arrival = self._wait_for_story_sandbox(card.number)
+        if arrival.success:
+            if located.badge.recovery_mode == "event_static":
+                if self.current_collection_target(card) is None:
+                    self._event_binding_conflicts.add(card.number)
+                    self._status("活动卡带身份", f"{card.card_id}进场地图标题不符，停止本卡")
+                    return NavigationResult(
+                        False, arrival.state, "活动卡进场地图标题不符", retryable=False,
+                    )
+                if not self._bind_event_badge(card.number, located.badge.ocr_number):
+                    return NavigationResult(
+                        False, arrival.state, "活动卡进场角标绑定冲突", retryable=False,
+                    )
+            self._entered_card_id = card.card_id
+            self._navigation_menu_open = False
+            return NavigationResult(True, arrival.state, card.card_id)
+        return arrival
+
+    def click_chapter_from_sandbox(self, number: int) -> bool:
+        opened = self.open_cartridge_quick_switcher_from_sandbox(category="story")
+        if not opened.success:
+            return False
+
+        def locate():
+            self._badge_category = "story"
+            found = self._wait_for_story_badge_with_scroll(number)
+            confirmed = self._confirm_story_badge_before_click(*found) if found else None
+            if not confirmed:
+                return False
+            located = LocatedStoryCard(CARD_BY_ID[f"Q_sp{number}"], *confirmed)
+            return self.click_confirmed_story_card(located, after_sleep=0).success
+
+        return retry_unsent_step(self.task, locate)
+
+    def click_confirmed_story_card(self, located, after_sleep=1.0):
         if not located.structure.complete_region:
             return NavigationResult(False, ScreenState.CARD_MENU, "卡带结构不完整，停止点击")
         card, badge_frame, badge = located.card, located.frame, located.badge
@@ -2220,14 +2166,9 @@ class StoryCardNavigationMixin:
         self.vision.click_client(
             badge.best.result.center,
             badge_frame.shape,
-            after_sleep=1.0,
+            after_sleep=after_sleep,
         )
-        arrival = self._wait_for_story_sandbox(card.number)
-        if arrival.success:
-            self._entered_card_id = card.card_id
-            self._navigation_menu_open = False
-            return NavigationResult(True, arrival.state, card.card_id)
-        return arrival
+        return NavigationResult(True, ScreenState.CARD_MENU, card.card_id)
 
     @staticmethod
     def _story_badge_identity_is_stable(
@@ -2326,6 +2267,12 @@ class StoryCardNavigationMixin:
             if callable(warning):
                 warning(f"跑图跑商：剧情游戏卡点击前{reason}，已停止点击。")
             return None
+        if detection.recovery_mode in ("event_bound", "event_static") and (
+            detection.recovery_mode != confirmed.recovery_mode
+            or detection.ocr_number != confirmed.ocr_number
+        ):
+            self._status("剧情角标点击复核", "活动卡遮挡身份层级或角标绑定已变化")
+            return None
         if not self._story_card_target_visible(confirmed_frame, confirmed):
             reason = "点击前复核的卡带框架被客户区边缘截断"
             self._status("剧情角标点击复核", reason)
@@ -2401,6 +2348,12 @@ class StoryCardNavigationMixin:
                 located,
             )
 
+        layout = self._observe_layout(located.frame)
+        if layout and layout.reward_switch is False:
+            return CollectionCardSelectionResult(
+                CollectionCardSelectionOutcome.FAILED,
+                NavigationResult(False, ScreenState.CARD_MENU, "请开启查看战场奖励后重试"),
+            )
         observed = self._collection_observation(located)
         confirmed = self._confirm_collection_completion(observed) if observed is not None else None
         if confirmed is None:
@@ -2430,7 +2383,8 @@ class StoryCardNavigationMixin:
             "卡带压制状态", f"{completion.suppress.state.value}: {completion.suppress.reason}",
         )
         self._status("卡带完成度", completion.state.value)
-        if done and not enter_visually_complete:
+        if (done and not enter_visually_complete
+                and confirmed.located.badge.recovery_mode != "event_static"):
             return CollectionCardSelectionResult(
                 CollectionCardSelectionOutcome.VISUALLY_COMPLETE,
                 NavigationResult(True, ScreenState.CARD_MENU, f"{card_id}视觉确认已启用动作完成"),
@@ -2468,6 +2422,12 @@ class StoryCardNavigationMixin:
                 CollectionCardSelectionOutcome.FAILED,
                 located,
             )
+        layout = self._observe_layout(located.frame)
+        if layout and layout.reward_switch is False:
+            return CollectionCardSelectionResult(
+                CollectionCardSelectionOutcome.FAILED,
+                NavigationResult(False, ScreenState.CARD_MENU, "请开启查看战场奖励后重试"),
+            )
         observed = self._collection_observation(located)
         confirmed = self._confirm_collection_completion(observed) if observed is not None else None
         if confirmed is None:
@@ -2489,6 +2449,14 @@ class StoryCardNavigationMixin:
                     NavigationResult(False, ScreenState.CARD_MENU, f"{card_id}完成状态复核失败"),
                 )
             completion = confirmed.completion
+        if confirmed.located.badge.recovery_mode in ("event_bound", "event_static") and (
+            confirmed.located.badge.recovery_mode != "event_bound"
+            or getattr(self, "_entered_card_id", None) != card_id
+        ):
+            return CollectionCardSelectionResult(
+                CollectionCardSelectionOutcome.FAILED,
+                NavigationResult(False, ScreenState.CARD_MENU, "活动卡回读身份未与实际入场一致"),
+            )
         self._status(
             "卡带吸取状态",
             f"{completion.absorb.state.value}: {completion.absorb.reason}",
@@ -2550,22 +2518,22 @@ class StoryCardNavigationMixin:
             if not sandbox.success:
                 return sandbox
 
-        self._status("导航状态", "从卡带箱庭识别快速切换按钮")
-        if not self._click_quick_switch(
-            timeout=QUICK_SWITCH_CLICK_TIMEOUT,
-            after_sleep=QUICK_SWITCH_CLICK_AFTER_SLEEP,
-        ):
-            return NavigationResult(
-                False,
-                ScreenState.SANDBOX,
-                "卡带箱庭内未稳定识别到快速切换按钮",
+        for attempt in range(2):
+            self._status("导航状态", "从卡带箱庭识别快速切换按钮")
+            opened = self._click_quick_switch(
+                timeout=QUICK_SWITCH_CLICK_TIMEOUT,
+                after_sleep=QUICK_SWITCH_CLICK_AFTER_SLEEP,
             )
-        if not self._wait_for_quick_switch_page():
-            return NavigationResult(
-                False,
-                self.classify(),
-                "点击快速切换按钮后未确认卡带选择页",
-            )
+            if opened and self._wait_for_quick_switch_page():
+                break
+            state = self.classify()
+            if attempt or state != ScreenState.SANDBOX:
+                reason = ("点击快速切换按钮后未确认卡带选择页" if opened
+                          else "卡带箱庭内未稳定识别到快速切换按钮")
+                return NavigationResult(False, state, reason)
+            confirmed = self._wait_for_current_sandbox()
+            if not confirmed.success:
+                return confirmed
 
         if not self._ensure_cartridge_category(category):
             return NavigationResult(
@@ -2575,60 +2543,26 @@ class StoryCardNavigationMixin:
             )
         return NavigationResult(True, ScreenState.CARD_MENU, "剧情游戏卡类别已确认")
 
-    @staticmethod
-    def _card_category(category: str) -> tuple[str, tuple[float, float], tuple[float, ...]]:
-        """(tab label, click point, highlight region) of a quick bar tab."""
-        if category == "character":
-            return "角色游戏卡", CHARACTER_CATEGORY_POINT, CHARACTER_CATEGORY_HIGHLIGHT_REGION
-        if category == "event":
-            return "活动游戏卡", EVENT_CATEGORY_POINT, EVENT_CATEGORY_HIGHLIGHT_REGION
-        return "剧情游戏卡", STORY_CATEGORY_POINT, STORY_CATEGORY_HIGHLIGHT_REGION
 
-    def _find_character_badge(
-        self,
-        frame: np.ndarray,
-        target_number: int,
-    ) -> tuple[StoryBadgeDetection | None, str]:
-        """The 角色游戏卡 tab: card n's number circle in its own fixed slot."""
-
-        x = (
-            CHARACTER_BADGE_FIRST_X + CHARACTER_BADGE_SPACING * (target_number - 1)
-        ) / FHD_1080.width
-        y = CHARACTER_BADGE_Y / FHD_1080.height
+    def _find_character_badge(self, frame, target_number):
+        row = self._row(frame)
         half_x = CHARACTER_BADGE_WINDOW / FHD_1080.width
-        half_y = CHARACTER_BADGE_WINDOW / FHD_1080.height
-        window = (
-            max(0.0, x - half_x),
-            max(0.0, y - half_y),
-            min(1.0, x + half_x),
-            min(1.0, y + half_y),
-        )
-        ranked = sorted(
-            (
-                StoryBadgeCandidate(
-                    number, self.vision.match(frame, replace(spec, relative_roi=window))
-                )
-                for number, spec in CHARACTER_BADGE_SPECS
-            ),
-            key=lambda candidate: candidate.result.score,
-            reverse=True,
-        )
-        best, runner_up = ranked[0], ranked[1]
-        gap = best.result.score - runner_up.result.score
-        self._status(
-            "角色角标",
-            (
-                f"{target_number}: 最像{best.number} m={best.result.score:.3f}, "
-                f"p={best.result.pixel_score:.3f}, z={best.result.zncc_score:.3f}; "
-                f"次像{runner_up.number} m={runner_up.result.score:.3f}"
-            ),
-        )
-        if best.number != target_number:
-            return None, f"角色卡{target_number}位置上最像的是{best.number}"
-        if best.result.score < CHARACTER_BADGE_MIN_SCORE or gap < CHARACTER_BADGE_MIN_MARGIN:
-            return None, (
-                f"角色卡{target_number}角标不够确定：m={best.result.score:.3f}"
-                f"（需>={CHARACTER_BADGE_MIN_SCORE:.2f}），领先{gap:.3f}"
-                f"（需>={CHARACTER_BADGE_MIN_MARGIN:.2f}）"
+        found = []
+        for slot in range(11):
+            x = (93 + 180 * slot) / FHD_1080.width
+            window = (max(0, x - half_x), row.offset(63 - CHARACTER_BADGE_WINDOW),
+                      min(1, x + half_x), row.offset(63 + CHARACTER_BADGE_WINDOW))
+            ranked = sorted(
+                (StoryBadgeCandidate(n, self.vision.match(
+                    frame, replace(spec, relative_roi=window),
+                ))
+                 for n, spec in CHARACTER_BADGE_SPECS),
+                key=lambda candidate: candidate.result.score, reverse=True,
             )
-        return StoryBadgeDetection(best, runner_up), ""
+            best, second = ranked[:2]
+            if (best.number == target_number and best.result.score >= CHARACTER_BADGE_MIN_SCORE
+                    and best.result.score - second.result.score >= CHARACTER_BADGE_MIN_MARGIN):
+                found.append(StoryBadgeDetection(best, second))
+        if len(found) == 1:
+            return found[0], ""
+        return None, f"角色卡{target_number}角标在 {len(found)} 个槽位达到门槛"

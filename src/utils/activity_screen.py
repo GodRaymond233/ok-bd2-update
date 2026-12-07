@@ -10,11 +10,15 @@ from src.utils.ocr_utils import normalize_ocr_text
 ACTIVITY_DAILY_NAME = "每日活动"
 ACTIVITY_DAILY_OWNER = "ActivityDailyTask"
 MODES = ("挑战战斗", "普通战斗")
-STAGES = (15, 10, 5)
+QUICK_ONLY = ("挑战战斗", 15)
+ACTIVITY_DESCRIPTION = (
+    "使用免费活动AP速战挑战15。开启自动推关后，依次推进普通和挑战各15关。"
+)
 QUICK_BATTLE_STEP = "活动快速战斗"
+ADVANCE_STEP = "活动普通推关"
 HOME_BANNER_ROI = (0.68, 0.42, 0.99, 0.85)
 STAGE_LIST = (0.122, 0.09, 0.158, 0.995)
-AP_COUNTER = (0.891, 0.016, 0.956, 0.082)
+AP_COUNTER = (0.86, 0.016, 0.956, 0.082)
 QUICK_BUTTON_BOUNDS = (0.49, 0.88, 0.67, 0.96)
 FREE_AP_SWITCH = (0.650, 0.351)
 MENU_BACK_POINT = (0.090, 0.046)
@@ -54,6 +58,17 @@ class ActivityScreen:
             round((x - dx) * self.width) : round((x + dx) * self.width),
         ]
         return float(np.median(patch)) if patch.size else 0.0
+
+    @cached_property
+    def loading(self):
+        if self.menu or self.stage_page or self.dialog or self.repeat_stage or self.result[0]:
+            return False
+        if any(any(word in text for word in ("touch", "登录", "登入", "点击开始", "标题"))
+               for text, _ in self.labels):
+            return False
+        # Loading has a nearly black canvas with sparse branding and a spinner.
+        gray = np.max(self.frame[::8, ::8, :3], axis=2)
+        return bool(np.percentile(gray, 95) < 55 and len(self.labels) <= 8)
 
     @cached_property
     def banner(self):
@@ -208,8 +223,105 @@ class ActivityScreen:
         return None
 
     @cached_property
+    def advance_entry(self):
+        if not self.stage_page:
+            return None
+        _, label = self.find("自动战斗", (.84, .92, .94, .98))
+        _, switch = self.find(r".{0,2}off", (.85, .87, .94, .94))
+        _, battle = self.find(r"战斗[^\d]{0,3}1", (.55, .87, .76, .96))
+        # Manual stages have one battle action and a victory objective.
+        _, victory = self.find(r".{0,2}在战斗中获胜", (.40, .24, .56, .36))
+        quick = self.quick_button()
+        if label and switch and battle and victory and not (quick and quick[0]):
+            if self.brightness(battle[0], battle[1] - .013) > 150:
+                return switch
+        return None
+
+    @cached_property
+    def cleared_non_milestone(self):
+        if not self.stage_page or self.stage_page[1] % 5 == 0:
+            return False
+        _, battle = self.find(r"战斗[^\d]{0,3}1", (.53, .87, .91, .96))
+        return bool(battle and self.brightness(battle[0], battle[1] - .013) > 150
+                    and not any(text in ("自动战斗", "off", "on") for text, (x, y) in self.labels
+                                if x > .83 and y > .86))
+
+    @cached_property
+    def repeat_target(self):
+        _, title = self.find("自动战斗", (.41, .21, .59, .28))
+        stage, _ = self.find(r"(普通战斗|挑战战斗)([1-9]|1[0-5])", (.42, .26, .58, .32))
+        _, next_stage = self.find(r"通关时将自动进行下一场战斗.*", (.35, .64, .65, .73))
+        return (stage[1], int(stage[2])) if title and stage and next_stage else None
+
+    @property
+    def repeat_stage(self):
+        return self.repeat_target[1] if self.repeat_target else None
+
+    def repeat_free_switch(self):
+        _, label = self.find("仅使用免费活动ap", (.33, .28, .53, .35))
+        if not self.repeat_stage or not label:
+            return None
+        y = label[1] + .018
+        left = self.brightness(.644, y, dx=.0025)
+        right = self.brightness(.656, y, dx=.0025)
+        if max(left, right) >= 160 and abs(left - right) >= 45:
+            return right > left, (.650, y)
+        return None
+
+    def repeat_submission(self):
+        switch = self.repeat_free_switch()
+        if not switch or not switch[0]:
+            return None
+        cost, button = self.find(r"战斗[^\d]{0,3}([1-9]\d*)", (.47, .71, .62, .81))
+        if cost and self.brightness(button[0], button[1] - .012) >= 160:
+            return int(cost[1]), button
+        return None
+
+    @cached_property
+    def advance_progress(self):
+        labels = [text for text, (x, y) in self.labels if 0 < x < .52 and .68 < y < .99]
+        match = re.search(r"第(\d+)次[/／]共(\d+)次", "".join(labels))
+        return tuple(map(int, match.groups())) if match else None
+
+    @cached_property
+    def advancing(self):
+        return bool(self.advance_progress or any(
+            "自动战斗进行中" in text or "结束自动战斗" in text or "停止自动战斗" in text
+            for text, (x, y) in self.labels if 0 < x < .52 and .68 < y < .99
+        ))
+
+    @cached_property
+    def advance_result(self):
+        if self.advancing:
+            return None
+        victories = [point for text, point in self.labels
+                     if .68 < point[0] < .86 and .02 < point[1] < .12
+                     and re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", text) == "victory"]
+        stage, _ = self.find(r"(普通战斗|挑战战斗)([1-9]|1[0-5])", (.70, .14, .89, .23))
+        mission_labels = sorted(
+            ((re.sub(r"^[^a-z]+|[^a-z]+$", "", text), point)
+             for text, point in self.labels
+             if .68 < point[0] < .85 and .10 < point[1] < .16),
+            key=lambda item: item[1][0],
+        )
+        mission = (len(mission_labels) == 1
+                   and re.fullmatch(r"m?issioncompleted", mission_labels[0][0])) or (
+            len(mission_labels) == 2
+            and [text for text, _ in mission_labels] == ["mission", "completed"]
+            and abs(mission_labels[0][1][1] - mission_labels[1][1][1]) < .02
+        )
+        _, back = self.find("返回", (.72, .89, .86, .98))
+        _, companion = self.find("前往下一个战斗|重新挑战", (.80, .89, .96, .98))
+        if (len(victories) == 1 and stage and mission and back and companion
+                and .07 <= companion[0] - back[0] <= .12
+                and abs(back[1] - companion[1]) < .02):
+            return (stage[1], int(stage[2])), back
+        return None
+
+    @cached_property
     def ap(self):
-        number, _ = self.find(r"(\d{1,3})/(\d{1,3})", AP_COUNTER)
+        # The adjacent +N may appear in the same OCR box as the free-AP counter.
+        number, _ = self.find(r"(\d{1,3})/(\d{1,3})(?:\+\d{1,3})?", AP_COUNTER)
         if number:
             count, capacity = map(int, number.groups())
             if 0 <= count <= capacity and capacity > 0:

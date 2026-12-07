@@ -63,8 +63,8 @@ msgstr "Enter the home from the main screen, confirm arrival, and return to the 
 msgid "从快速切换页的生活玩法游戏卡带2号位进入梦幻广场并完成女神像许愿。"
 msgstr "Enter Glutti Square from slot 2 of the Life cartridge list and complete the goddess statue wish."
 
-msgid "从首页进入快速狩猎，调度米饭并补充数量最少的属性圣石。"
-msgstr "Open Quick Hunt, allocate rice, and replenish the elemental crystals with the lowest stock."
+msgid "快速狩猎旧入口，可单独运行。批量日常通过每日结算分配米饭和火把。"
+msgstr "Run the legacy Quick Hunt separately. The daily routine allocates rice and torches through Daily Settlement."
 
 msgid "任务状态确认"
 msgstr "Task status confirmation"
@@ -222,17 +222,65 @@ msgstr "Quick Hunt resource preference"
 msgid "忽视双倍"
 msgstr "Ignore bonus stages"
 
-msgid "打开经营管理弹窗并执行一键获得。"
-msgstr "Open the management window and use Claim All."
+msgid "每日结算"
+msgstr "Daily Settlement"
 
-msgid "执行一键收菜"
-msgstr "Run Claim All"
+msgid "每日结算默认刷当前狩猎场一次，剩余米饭刷金币，火把补数量最少的圣石。一键日常会接着使用免费鸡尾酒进行镜中之战。"
+msgstr "By default, run the current hunting stage once, spend the remaining rice on gold and use torches for the least-stocked crystal. In Complete Dailies, Mirror Wars follows using free cocktails."
+
+msgid "每日结算米饭策略"
+msgstr "Settlement rice strategy"
+
+msgid "每日结算双倍优先"
+msgstr "Preferred bonus stage"
+
+msgid "每日结算圣石目标"
+msgstr "Settlement crystal target"
+
+msgid "每日结算界面等待秒数"
+msgstr "Settlement page timeout (seconds)"
+
+msgid "每日结算执行等待秒数"
+msgstr "Settlement completion timeout (seconds)"
+
+msgid "每日结算 OCR 阈值"
+msgstr "Settlement OCR threshold"
+
+msgid "已人工核对的结算记录号"
+msgstr "Manually verified settlement record ID"
+
+msgid "是否执行每日结算。"
+msgstr "Enable Daily Settlement."
+
+msgid "双倍图优先会先看哥布林遗迹/史莱姆王国的 UP 角标，没有角标时刷狩猎场；也可以固定某一行或不动米饭。"
+msgstr "Prefer a bonus stage in Goblin Ruins or Slime Kingdom, then fall back to the hunting ground. You can also select a fixed stage or keep your rice."
+
+msgid "两张图同时有 UP 角标时优先刷哪一张。"
+msgstr "Choose which stage to run when both have a bonus."
+
+msgid "火把给数量最少的属性，或指定属性；不打圣石洞穴会保留火把。"
+msgstr "Use torches for the least-stocked or selected element. Skip crystal caves to keep your torches."
+
+msgid "点击入口后等待每日结算页面出现的最长时间。"
+msgstr "Maximum wait for the settlement page to open."
+
+msgid "点击一键进行后等待奖励弹窗和结算完成的最长时间。"
+msgstr "Maximum wait for rewards and settlement after submitting."
+
+msgid "每日结算界面文字识别的最低置信度。"
+msgstr "Minimum OCR confidence on the settlement page."
+
+msgid "在游戏内核对消耗后，填写错误提示中的记录号以归档该笔结算。"
+msgstr "After checking the cost in the game, enter the record ID from the error message to archive that settlement."
+
+msgid "是否在一键完成日常中执行每日结算。"
+msgstr "Run Daily Settlement as part of Complete Dailies."
 
 msgid "执行公会签到"
 msgstr "Run guild check-in"
 
-msgid "执行公会签到、小屋签到和酒馆一键收菜。"
-msgstr "Run the guild check-in, home check-in, and pub Claim All tasks."
+msgid "执行公会签到和小屋签到。"
+msgstr "Check in at the guild and at home."
 
 msgid "执行地图采集"
 msgstr "Run map collection"
@@ -252,8 +300,92 @@ msgstr "Use the daily 08:00 inventory batch to enter Q_sp6, complete Bargain, an
 msgid "按每日23:00刷新后的有效日期出售最高价商品。"
 msgstr "Sell highest-price items using the effective date after the daily 23:00 refresh."
 
-msgid "按顺序执行已开启的公会、小屋、酒馆、快速狩猎、抽抽乐、广场、PVP和跑商。"
-msgstr "Run enabled guild, home, pub, Quick Hunt, free draw, square, PVP, and trading tasks in order."
+msgid "先签到，再每日结算并进行镜中之战。按勾选执行活动、装备、跑图和跑商，最后领奖。"
+msgstr "Check in, then run Daily Settlement and Mirror Wars. Run selected event, equipment, map collection and trade tasks before claiming rewards."
+
+msgid "自定义刷取方案"
+msgstr "Custom farming plan"
+
+msgid "每日结算火把分配"
+msgstr "Daily Settlement torch allocation"
+
+msgid "每日结算狩猎场关卡"
+msgstr "Daily Settlement hunting stage"
+
+msgid "每日结算狩猎场难度"
+msgstr "Hunting Grounds difficulty"
+
+msgid "每日结算哥布林遗迹难度"
+msgstr "Goblin Ruins difficulty"
+
+msgid "每日结算史莱姆王国难度"
+msgstr "Slime Kingdom difficulty"
+
+msgid "每日结算圣石洞穴难度"
+msgstr "Crystal Cave difficulty"
+
+msgid "保持游戏当前"
+msgstr "Keep the current difficulty"
+
+msgid "保持当前选择"
+msgstr "Keep the current selection"
+
+msgid "最高已解锁"
+msgstr "Highest unlocked"
+
+msgid "公会签到"
+msgstr "Guild check-in"
+
+msgid "装备模式"
+msgstr "Equipment mode"
+
+msgid "一键分解"
+msgstr "Bulk dismantle"
+
+msgid "一键强化并自动分解"
+msgstr "Bulk upgrade and automatically dismantle"
+
+msgid "强化金币上限"
+msgstr "Gold limit per upgrade batch"
+
+msgid "强化件数上限"
+msgstr "Equipment limit per upgrade batch"
+
+msgid "一键强化并自动分解的金币上限。设为正整数才可执行。"
+msgstr "Set a positive gold limit to allow bulk upgrades and automatic dismantling."
+
+msgid "每次最多选择的未锁定、未装备 N/R 件数。"
+msgstr "Maximum number of unlocked, unequipped N/R items per batch."
+
+msgid "未通关时自动推关"
+msgstr "Automatically advance uncleared event stages"
+
+msgid "仅在挑战15关使用免费活动AP速战；启用自动推关时，从普通战斗连续通关后的下一关开始。"
+msgstr "Use free event AP for Quick Battle on Challenge 15 only. When automatic progression is enabled, start at the first uncleared Normal stage."
+
+msgid "挑战玩法余量预检"
+msgstr "Check free cocktails on the Challenges tab"
+
+msgid "PVP 入口"
+msgstr "Mirror Wars entry"
+
+msgid "挑战玩法直达"
+msgstr "Enter from Challenges"
+
+msgid "快速切换卡带"
+msgstr "Quick cartridge switch"
+
+msgid "PVP 后台模式"
+msgstr "Run Mirror Wars in the background"
+
+msgid "等待后台完成再结束"
+msgstr "Wait for background battles when run individually"
+
+msgid "后台 PVP 最长等待分钟"
+msgstr "Background battle timeout (minutes)"
+
+msgid "救赎之塔挑战玩法直达"
+msgstr "Enter Tower of Salvation from Challenges"
 
 msgid "收藏重建周期"
 msgstr "Favorites rebuild cycle"
@@ -266,6 +398,15 @@ msgstr "Cooking cycle"
 
 msgid "日常/周常"
 msgstr "Daily / weekly"
+
+msgid "请开启查看战场奖励后重试"
+msgstr "Enable Show Battle Rewards and try again."
+
+msgid "未出现活动游戏卡页签"
+msgstr "The event cartridge tab is missing."
+
+msgid "该类别有置顶卡带，固定槽位不可信，请取消置顶后重试"
+msgstr "Unpin the cartridges in this category before selecting a fixed slot."
 
 msgid "是否允许一键完成日常按顺序执行已开启的子任务。"
 msgstr "Allow Complete Dailies to run enabled subtasks in order."
@@ -452,3 +593,358 @@ msgstr "Horizontal percentage of the mouse click position, from 0 to 100."
 
 msgid "鼠标点击位置的纵向百分比，范围 0 到 100。"
 msgstr "Vertical percentage of the mouse click position, from 0 to 100."
+
+msgid "勾选任务加入日常，点击任务名称查看设置。"
+msgstr "Select the tasks to include. Click a task name to view its settings."
+
+msgid "未加入一键日常"
+msgstr "Excluded from daily routine"
+
+msgid "前一项失败后未能回到主页，本次未执行"
+msgstr "Skipped because the previous task could not return home"
+
+msgid "今日已完成，本次跳过"
+msgstr "Skipped because it is already complete today"
+
+msgid "赛季结算期间，本次跳过"
+msgstr "Skipped during season settlement"
+
+msgid "鲜血鸡尾酒不足，本次跳过战斗"
+msgstr "Battle skipped because there are not enough Blood Cocktails"
+
+msgid "失败后等待重试"
+msgstr "Waiting to retry after failure"
+
+msgid "本周已完成"
+msgstr "Done this week"
+
+msgid "今日额度已用完"
+msgstr "Daily quota used"
+
+msgid "加入一键日常"
+msgstr "Include in daily routine"
+
+msgid "生成报告"
+msgstr "Create report"
+
+msgid "已知晓"
+msgstr "Acknowledge"
+
+msgid "标记此问题为已知晓"
+msgstr "Acknowledge this issue"
+
+msgid "未找到一键完成日常任务。"
+msgstr "The daily routine task is unavailable."
+
+msgid "设置"
+msgstr "Settings"
+
+msgid "运行全部"
+msgstr "Run all"
+
+msgid "按顺序重新执行所有已勾选的任务，包括今日已完成的"
+msgstr "Run all selected tasks in order, including tasks completed today"
+
+msgid "仅运行未完成"
+msgstr "Run unfinished"
+
+msgid "跳过今日已完成的任务"
+msgstr "Skip tasks completed today"
+
+msgid "该任务没有可调整的设置。"
+msgstr "This task has no settings."
+
+msgid "任务运行期间可查看状态，结束后可调整设置。"
+msgstr ""
+"You can view status while the task runs and edit settings when it finishes."
+
+msgid "已停用"
+msgstr "Off"
+
+msgid "已暂停"
+msgstr "Paused"
+
+msgid "执行中"
+msgstr "Running"
+
+msgid "正在启动游戏"
+msgstr "Starting game"
+
+msgid "登录游戏后自动执行"
+msgstr "Runs after login"
+
+msgid "其他任务排队中"
+msgstr "Other tasks are queued"
+
+msgid "一键日常已停用 · 在「一键完成日常」的设置中开启"
+msgstr "Daily routine is off. Enable it in its settings."
+
+msgid "今日已全部完成"
+msgstr "All tasks done today"
+
+msgid "任务未完成"
+msgstr "Task did not finish"
+
+msgid "今日执行失败"
+msgstr "Failed today"
+
+msgid "正在执行"
+msgstr "Running"
+
+msgid "今日已完成"
+msgstr "Done today"
+
+msgid "本次跳过"
+msgstr "Skipped this run"
+
+msgid "今日未完成"
+msgstr "Not finished today"
+
+msgid "启用一键日常"
+msgstr "Enable daily routine"
+
+msgid "启动后执行未完成"
+msgstr "Run unfinished tasks on startup"
+
+msgid "完成后关机"
+msgstr "Shut down when done"
+
+msgid "已完成"
+msgstr "Done"
+
+msgid "失败"
+msgstr "Failed"
+
+msgid "跳过"
+msgstr "Skipped"
+
+msgid "待执行"
+msgstr "Waiting"
+
+msgid "未参与"
+msgstr "Excluded"
+
+msgid "任务执行失败"
+msgstr "Task failed"
+
+msgid "收尾中"
+msgstr "Finishing up"
+
+msgid "准备日常任务"
+msgstr "Preparing daily tasks"
+
+msgid "任务失败"
+msgstr "Task failed"
+
+msgid "，含 incidents.log"
+msgstr ", including incidents.log"
+
+msgid "立即生成问题报告"
+msgstr "Create report now"
+
+msgid "暂不生成"
+msgstr "Later"
+
+msgid "正在记录现场…"
+msgstr "Capturing evidence…"
+
+msgid "正在整理诊断日志…"
+msgstr "Preparing diagnostic logs…"
+
+msgid "报告已生成。"
+msgstr "Report created."
+
+msgid "反馈文案已复制。"
+msgstr "Feedback text copied."
+
+msgid "请手动复制反馈文案。"
+msgstr "Copy the feedback text manually."
+
+msgid "请手动打开报告目录。"
+msgstr "Open the report folder manually."
+
+msgid "选定故障的证据已过期，保留待处理提醒。"
+msgstr "Evidence for the selected issue has expired. The issue remains open."
+
+msgid "问题报告"
+msgstr "Issue report"
+
+msgid "记录游戏现场并暂停执行器"
+msgstr "Capture the game and pause automation"
+
+msgid "记录现场"
+msgstr "Capture evidence"
+
+msgid "忽略"
+msgstr "Ignore"
+
+msgid "现场证据"
+msgstr "Captured evidence"
+
+msgid "附带此刻画面"
+msgstr "Include current screenshot"
+
+msgid "问题描述"
+msgstr "Describe the issue"
+
+msgid "当时在做什么？画面停在哪里？"
+msgstr "What were you doing? Where did the game stop?"
+
+msgid "生成诊断 ZIP"
+msgstr "Create diagnostic ZIP"
+
+msgid "在文件夹中显示 ZIP"
+msgstr "Show ZIP in folder"
+
+msgid "再次复制文案"
+msgstr "Copy text again"
+
+msgid "保持暂停"
+msgstr "Keep paused"
+
+msgid "继续原任务"
+msgstr "Resume task"
+
+msgid "最近报告"
+msgstr "Recent reports"
+
+msgid "复制失败，请重试。"
+msgstr "Copy failed. Try again."
+
+msgid "记录现场并开始"
+msgstr "Capture and start report"
+
+msgid "incidents.log 已留存"
+msgstr "incidents.log captured"
+
+msgid "运行日志"
+msgstr "Execution log"
+
+msgid "故障截图"
+msgstr "Failure screenshot"
+
+msgid "关闭"
+msgstr "Close"
+
+msgid "打开目录"
+msgstr "Open folder"
+
+msgid "还没有生成过报告"
+msgstr "No reports yet"
+
+msgid "计划任务启动失败"
+msgstr "Scheduled starts that failed"
+
+msgid "配置备份与恢复"
+msgstr "Configuration backup and restore"
+
+msgid "恢复会替换当前设置与进度，完成后请重新启动。"
+msgstr ""
+"Restoring replaces your current settings and progress. Restart when it "
+"finishes."
+
+msgid "立即备份"
+msgstr "Back up now"
+
+msgid "恢复所选备份"
+msgstr "Restore selected backup"
+
+msgid "（无法校验）"
+msgstr " (unverified)"
+
+msgid "请先结束任务、启动或问题报告，并暂停执行器。"
+msgstr ""
+"Finish running tasks, startup, and any open report, then pause automation."
+
+msgid "请等待任务结束后重试。"
+msgstr "Wait for the task to finish and try again."
+
+msgid "配置与进度已备份。"
+msgstr "Settings and progress backed up."
+
+msgid "恢复配置"
+msgstr "Restore configuration"
+
+msgid "退出"
+msgstr "Quit"
+
+msgid "配置已恢复。关闭此窗口后重新启动客户端。"
+msgstr "Configuration restored. Close this window and restart the client."
+
+msgid "执行器尚未退出，配置恢复已取消。"
+msgstr "Automation did not stop. Configuration restore was canceled."
+
+msgid "当前配置来自 {previous}。请选择 {version} 的备份。恢复前会备份当前配置。"
+msgstr ""
+"The active configuration is from {previous}. Select a {version} backup. Your"
+" current data will be backed up before restoring."
+
+msgid "{date} · {count} 个文件"
+msgstr "{date} · {count} files"
+
+msgid "配置恢复失败：{error}"
+msgstr "Could not restore configuration: {error}"
+
+msgid ""
+"{time} · {task} · 退出码 {code}\n"
+"{reason}"
+msgstr ""
+"{time} · {task} · Exit code {code}\n"
+"{reason}"
+
+msgid "{name}加入一键日常"
+msgstr "Include {name} in daily routine"
+
+msgid "今日已完成 {done} 项，共勾选 {total} 项"
+msgstr "{done} of {total} selected tasks done today"
+
+msgid "{name} 运行中"
+msgstr "{name} is running"
+
+msgid "今日 {count} 项失败"
+msgstr "{count} failures today"
+
+msgid "{name}失败"
+msgstr "{name} failed"
+
+msgid "生成报告 · {name} · {reason}"
+msgstr "Create report · {name} · {reason}"
+
+msgid "标记「{name}」此条问题为已知晓"
+msgstr "Acknowledge this issue in {name}"
+
+msgid "，约 {minutes} 分钟后可执行"
+msgstr ", retry available in about {minutes} min"
+
+msgid " · 上次执行 {stamp}"
+msgstr " · Last run {stamp}"
+
+msgid "下一项 · {name}"
+msgstr "Next · {name}"
+
+msgid "{count} 个问题"
+msgstr "{count} issues"
+
+msgid "生成报告 · {detail}"
+msgstr "Create report · {detail}"
+
+msgid "已暂停 · {title}"
+msgstr "Paused · {title}"
+
+msgid "已留存 {count} 张故障截图{logs}。"
+msgstr "Captured {count} failure screenshots{logs}."
+
+msgid "{name}执行失败"
+msgstr "{name} failed"
+
+msgid "请打开 {path}"
+msgstr "Open {path}"
+
+msgid "{size} / {limit} 字 · 至少 5 字"
+msgstr "{size} / {limit} characters · 5 minimum"
+
+msgid "故障截图 ×{count}"
+msgstr "Failure screenshots ×{count}"
+
+msgid "运行事件 ×{count}"
+msgstr "Execution events ×{count}"

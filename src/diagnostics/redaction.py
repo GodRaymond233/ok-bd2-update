@@ -11,6 +11,7 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?i)\b(?:Bearer|Basic|Token)\s+(?![=:])[A-Za-z0-9._~+/=-]+"
 )
 _EMAIL_RE = re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b")
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:set-)?cookie[ \t]*:)[ \t]*[^\r\n]*")
 # 键词后允许 [A-Z0-9_-]{0,24} 后缀（secret_key / password_hash）；
 # 值为 "Bearer/Basic/Token + 凭据" 形态时不在此匹配，留给 _AUTH_SCHEME_RE
 # 连同后续凭据一起脱敏，否则 scheme 词被当作值吞掉后会泄漏真正的凭据。
@@ -48,11 +49,12 @@ class DiagnosticRedactor:
     def __init__(self, *, known_roots: list[Path] | None = None):
         roots = [Path.home(), Path.cwd()]
         roots.extend(known_roots or [])
-        self._known_roots = sorted(
-            {str(path.resolve()) for path in roots if str(path)},
-            key=len,
-            reverse=True,
-        )
+        paths = {str(path.resolve()) for path in roots if str(path)}
+        paths.update(path.replace("\\", "/") for path in tuple(paths))
+        self._root_patterns = [
+            re.compile(re.escape(path), re.IGNORECASE)
+            for path in sorted(paths, key=len, reverse=True)
+        ]
         self._known_values = sorted(
             {
                 value
@@ -65,14 +67,8 @@ class DiagnosticRedactor:
 
     def redact(self, value: object) -> str:
         text = _CONTROL_RE.sub("", str(value))
-        for root in self._known_roots:
-            text = re.sub(re.escape(root), "<PATH>", text, flags=re.IGNORECASE)
-            text = re.sub(
-                re.escape(root.replace("\\", "/")),
-                "<PATH>",
-                text,
-                flags=re.IGNORECASE,
-            )
+        for pattern in self._root_patterns:
+            text = pattern.sub("<PATH>", text)
         text = _PLACEHOLDER_PATH_RE.sub(
             lambda match: _path_placeholder(match.group(0)),
             text,
@@ -82,6 +78,7 @@ class DiagnosticRedactor:
 
         # 键值对先于认证头：否则 "Token = abc" 会被 _AUTH_SCHEME_RE 当成
         # "Token + =" 只吞掉键名，把真实值留在明文里。
+        text = _COOKIE_HEADER_RE.sub(r"\1 <REDACTED>", text)
         text = _SECRET_RE.sub(
             lambda match: f"{match.group('quote')}{match.group('key')}"
             f"{match.group('quote')}{match.group('sep')}<REDACTED>",

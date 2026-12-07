@@ -18,7 +18,9 @@ from ok.task.TaskExecutor import TaskExecutor
 from ok.util.logger import Logger
 from ok.util.process import prevent_sleeping
 
+from src.compat.child_session import ChildSessionInputStopped
 from src.tasks.login_gate import defer_until_login
+from src.ui.task_icons import FAILURE_PROMPT_OPTION
 from src.utils.topmost_alert import show_task_failure_alert
 
 logger = Logger.get_logger(__name__)
@@ -60,7 +62,15 @@ def _execute(self):
                 communicate.task.emit(task)
             self._prepare_task_for_run(is_trigger_task)
             if cycled or self._frame is None:
-                if self.next_frame(time_out=4) is None and is_trigger_task:
+                try:
+                    frame = self.next_frame(time_out=4)
+                except CaptureException as error:
+                    if not is_trigger_task:
+                        raise
+                    logger.warning(f"trigger frame unavailable, skip this cycle: {error}")
+                    communicate.capture_error.emit()
+                    frame = None
+                if frame is None and is_trigger_task:
                     logger.info("no frame available, skip remaining trigger tasks")
                     self.trigger_task_index = len(self.trigger_tasks) - 1
                     continue
@@ -101,17 +111,22 @@ def _execute(self):
                     self.device_manager.stop_hwnd()
                     time.sleep(5)
                     communicate.quit.emit()
-        except TaskDisabledException:
+        except TaskDisabledException as error:
             logger.info(f"TaskDisabledException, continue {task}")
             if not is_trigger_task:
                 # As in ok-script 3.0.10: a one-time task that raised it itself is
                 # finished, otherwise the executor would pick it again; trigger tasks
                 # keep their enabled setting.
                 task.disable()
+            uncertain_input = isinstance(error, ChildSessionInputStopped)
+            if uncertain_input:
+                task.info_set("Error", str(error))
             if not returned:
-                _record_interrupted(task, is_trigger_task, "已中止")
+                _record_interrupted(task, is_trigger_task, "失败" if uncertain_input else "已中止")
             self._finish_task(task, is_trigger_task)
-            communicate.notification.emit("Stopped", task.name, False, False, None, None, None)
+            notify_text = str(error) if uncertain_input else "Stopped"
+            communicate.notification.emit(notify_text, task.name, uncertain_input, False,
+                                             None, None, None)
         except FinishedException:
             logger.info("FinishedException, breaking")
             if not returned:
@@ -139,7 +154,7 @@ def _execute(self):
                 communicate.screenshot.emit(
                     frame, f"error/error_{type(task).__name__}_{type(error).__name__}", True, None
                 )
-            if not is_trigger_task:
+            if not is_trigger_task and self.basic_options.get(FAILURE_PROMPT_OPTION, True):
                 # The app's own failure dialog stays behind the game window;
                 # raise an always-on-top box so a crash is actually noticed.
                 show_task_failure_alert(name, message)

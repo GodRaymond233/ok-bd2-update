@@ -10,7 +10,11 @@ from ok.device.capture import HwndWindow, BrowserCaptureMethod, update_capture_m
     ADBCaptureMethod
 from ok.device.interaction import PostMessageInteraction, GenshinInteraction, ForegroundPostMessageInteraction, \
     PynputInteraction, PyDirectInteraction, BrowserInteraction, ADBInteraction
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.core.events import communicate
+
+# The child-session capture method and interaction share this name (app config 'child_session').
+CHILD_SESSION = 'ChildSession'
 from ok.util.collection import parse_ratio
 from ok.util.config import Config
 from ok.util.file import delete_if_exists
@@ -42,6 +46,18 @@ def method_name(method):
     return method.__name__ if isinstance(method, type) else str(method)
 
 
+def _running_in_child_session():
+    try:
+        from ok.child_session import win_api
+        is_child, reason = win_api.in_child_session()
+        if is_child:
+            logger.info(f'app is already in a child session ({reason}); disabling ChildSession')
+        return bool(is_child)
+    except Exception as e:
+        logger.debug(f'in_child_session check failed: {e}')
+        return False
+
+
 class DeviceManager:
 
     def __init__(self, app_config, exit_event=None, global_config=None):
@@ -62,6 +78,18 @@ class DeviceManager:
         self.windows_capture_config = app_config.get('windows')
         self.adb_capture_config = app_config.get('adb')
         self.browser_config = app_config.get('browser')
+        self.in_child_session = _running_in_child_session() if app_config.get('windows') else False
+        # Optional: run the Windows game in a child session (requires a 'windows' config
+        # and cannot be used when the app is already running inside a child session).
+        self.child_session_config = (
+            app_config.get('child_session')
+            if app_config.get('windows') and not self.in_child_session
+            else None
+        )
+        self._child_session_client = None
+        self._pc_hwnd_window = None
+        self._temp_capture = None
+        self._temp_interaction = None
         self.debug = app_config.get('debug')
         self.interaction = None
         self.device_dict = {}
@@ -91,20 +119,39 @@ class DeviceManager:
             else:
                 selected_interaction = interaction
 
-            saved_interaction = self.config.get('interaction')
-            if saved_interaction:
-                if isinstance(interaction, list):
-                    for item in interaction:
-                        item_name = item.__name__ if isinstance(item, type) else item
+            if self.in_child_session:
+                # Temporary override for this run: switch to the first available default
+                # capture and interaction without overwriting the saved devices config.
+                default_captures = self.available_capture_methods({'device': 'windows'})
+                self._temp_capture = default_captures[0] if default_captures else default_capture
+                default_interactions = self.available_interaction_methods({'device': 'windows'})
+                self._temp_interaction = (
+                    default_interactions[0]
+                    if default_interactions
+                    else method_name(selected_interaction or 'Pynput')
+                )
+            else:
+                saved_interaction = self.config.get('interaction')
+                if saved_interaction:
+                    if isinstance(interaction, list):
+                        for item in interaction:
+                            item_name = item.__name__ if isinstance(item, type) else item
+                            if saved_interaction == item_name:
+                                selected_interaction = item
+                                break
+                    else:
+                        item_name = interaction.__name__ if isinstance(interaction, type) else interaction
                         if saved_interaction == item_name:
-                            selected_interaction = item
-                            break
-                else:
-                    item_name = interaction.__name__ if isinstance(interaction, type) else interaction
-                    if saved_interaction == item_name:
-                        selected_interaction = interaction
+                            selected_interaction = interaction
+                # The ChildSession capture and interaction only work together.
+                if self.config.get('capture') == CHILD_SESSION and self.child_session_config:
+                    selected_interaction = CHILD_SESSION
+                    if saved_interaction != CHILD_SESSION:
+                        self.config['interaction'] = CHILD_SESSION
 
-            if selected_interaction == 'PostMessage':
+            if selected_interaction == CHILD_SESSION:
+                self.win_interaction_class = ChildSessionInteraction
+            elif selected_interaction == 'PostMessage':
                 self.win_interaction_class = PostMessageInteraction
             elif selected_interaction == 'Genshin':
                 self.win_interaction_class = GenshinInteraction
@@ -142,6 +189,21 @@ class DeviceManager:
                 capture_method.close()
             except Exception as e:
                 logger.error(f'capture method close failed: {e}')
+        self.end_child_session()
+
+    def end_child_session(self):
+        """The child session lives and dies with this app: sign it out on exit."""
+        if not self.child_session_config or getattr(self, '_child_session_ended', False):
+            return
+        self._child_session_ended = True
+        try:
+            from ok.child_session import win_api
+            session = win_api.child_session_id()
+            if session is not None:
+                logger.info(f'signing out child session {session}')
+                win_api.logoff(session, wait=False)
+        except Exception as e:
+            logger.error(f'child session sign-out failed: {e}')
 
     def select_hwnd(self, exe, hwnd):
         self.config['selected_exe'] = exe
@@ -283,8 +345,22 @@ class DeviceManager:
 
             if width != 0:
                 pc_device["resolution"] = f"{width}x{height}"
+            self._report_child_session_window(pc_device)
             self._replace_pc_devices({imei: pc_device})
             return imei
+
+    def _report_child_session_window(self, pc_device):
+        """With the ChildSession capture the game window lives in the child session, not on
+        this desktop; report its state there."""
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
+        if self._active_capture() != CHILD_SESSION or not isinstance(self.capture_method,
+                                                                     ChildSessionCaptureMethod):
+            return
+        window = self.capture_method.hwnd_window
+        pc_device['connected'] = window.exists
+        if window.exists:
+            pc_device['width'], pc_device['height'] = window.width, window.height
+            pc_device['resolution'] = f'{window.width}x{window.height}'
 
     def update_browser_device(self):
         if self.browser_config and windows_graphics_available():
@@ -303,6 +379,20 @@ class DeviceManager:
                 "connected": connected,
                 "resolution": f"{width}x{height}"
             }
+
+    def child_session_client(self):
+        """The agent client for the child-session capture and interaction (created on first use)."""
+        if self._child_session_client is None:
+            from ok.child_session.client import AgentClient
+            from ok.child_session.host import project_dir
+            self._child_session_client = AgentClient(project_dir())
+        return self._child_session_client
+
+    def uses_child_session(self):
+        """True when the PC game runs in the child session (the ChildSession capture is selected)."""
+        preferred = self.get_preferred_device()
+        return (bool(self.child_session_config) and preferred is not None
+                and preferred.get('device') == 'windows' and self._active_capture() == CHILD_SESSION)
 
     def do_refresh(self, current=False):
         try:
@@ -534,6 +624,14 @@ class DeviceManager:
         preferred = self.device_dict.get(imei)
         return preferred
 
+    def _active_capture(self):
+        temp = self.__dict__.get('_temp_capture')
+        return temp if temp is not None else self.config.get('capture')
+
+    def _active_interaction(self):
+        temp = self.__dict__.get('_temp_interaction')
+        return temp if temp is not None else self.config.get('interaction')
+
     def get_preferred_capture(self):
         """Return the capture method in effect for the preferred device.
 
@@ -541,8 +639,16 @@ class DeviceManager:
         example ``browser`` after switching to a PC window), so fall back to the
         device's first available method in that case.
         """
-        selected = self.config.get("capture")
+        selected = DeviceManager._active_capture(self)
         available = self.available_capture_methods()
+        if not available or selected in available:
+            return selected
+        return available[0]
+
+    def get_preferred_interaction(self):
+        """Return the interaction method in effect for the preferred device."""
+        selected = DeviceManager._active_interaction(self)
+        available = self.available_interaction_methods()
         if not available or selected in available:
             return selected
         return available[0]
@@ -556,7 +662,10 @@ class DeviceManager:
         if kind == 'windows':
             configured = (self.windows_capture_config or {}).get('capture_method', [])
             methods = configured if isinstance(configured, list) else [configured]
-            return [method_name(item) for item in (methods or ['windows']) if item]
+            names = [method_name(item) for item in (methods or ['windows']) if item]
+            if self.child_session_config:
+                names.append(CHILD_SESSION)
+            return names
         if kind == 'browser':
             return ['browser']
         methods = ['adb']
@@ -580,6 +689,10 @@ class DeviceManager:
         if kind == 'windows':
             configured = (self.windows_capture_config or {}).get('interaction', [])
             methods = configured if isinstance(configured, list) else [configured]
+            # The ChildSession capture only works with the ChildSession interaction, and
+            # that interaction only reaches a game running in the child session.
+            if self.child_session_config and DeviceManager._active_capture(self) == CHILD_SESSION:
+                return [CHILD_SESSION]
             return [method_name(item) for item in (methods or ['Pynput']) if item]
         if kind == 'browser':
             return ['BrowserInteraction']
@@ -596,12 +709,35 @@ class DeviceManager:
             self.config.save_file()
 
     def set_capture(self, capture):
+        if capture == CHILD_SESSION and not self.child_session_config:
+            logger.warning('ChildSession capture ignored: child session is disabled')
+            return
+        if getattr(self, 'in_child_session', False):
+            if self._active_capture() != capture:
+                self._temp_capture = capture
+                self.start()
+            return
         if self.config.get("capture") != capture:
+            previous = self.config.get("capture")
             self.config['capture'] = capture
+            # The child-session capture and input both go through the agent, so they pair up.
+            if capture == CHILD_SESSION and self.config.get('interaction') != CHILD_SESSION:
+                self._interaction_before_child_session = self.config.get('interaction')
+                self.config['interaction'] = CHILD_SESSION
+                self.win_interaction_class = ChildSessionInteraction
+            elif previous == CHILD_SESSION and self.config.get('interaction') == CHILD_SESSION:
+                restore = getattr(self, '_interaction_before_child_session', None)
+                names = self.available_interaction_methods({'device': 'windows'})
+                restore = restore if restore in names and restore != CHILD_SESSION else (names[0] if names else '')
+                self.config['interaction'] = ''
+                self.set_interaction(restore)
             self.start()
 
     def set_interaction(self, interaction):
         interaction_name = interaction.__name__ if isinstance(interaction, type) else interaction
+        if interaction_name == CHILD_SESSION and not self.child_session_config:
+            logger.warning('ChildSession interaction ignored: child session is disabled')
+            return
         
         config_interaction = self.windows_capture_config.get('interaction') if self.windows_capture_config else None
         if isinstance(interaction, str):
@@ -613,9 +749,19 @@ class DeviceManager:
             elif isinstance(config_interaction, type) and config_interaction.__name__ == interaction:
                 interaction = config_interaction
 
-        if self.config.get("interaction") != interaction_name:
-            self.config['interaction'] = interaction_name
-            if interaction == 'PostMessage':
+        if interaction_name not in self.available_interaction_methods({'device': 'windows'}) \
+                and self._active_capture() == CHILD_SESSION and self.child_session_config:
+            logger.warning(f'interaction {interaction_name} ignored: the ChildSession capture '
+                           f'only works with the ChildSession interaction')
+            return
+        if self._active_interaction() != interaction_name:
+            if getattr(self, 'in_child_session', False):
+                self._temp_interaction = interaction_name
+            else:
+                self.config['interaction'] = interaction_name
+            if interaction == CHILD_SESSION:
+                self.win_interaction_class = ChildSessionInteraction
+            elif interaction == 'PostMessage':
                 self.win_interaction_class = PostMessageInteraction
             elif interaction == 'Genshin':
                 self.win_interaction_class = GenshinInteraction
@@ -641,7 +787,11 @@ class DeviceManager:
             self.hwnd_window.update_window(title, exe, frame_width, frame_height, player_id, hwnd_class, top_hwnd_class)
 
     def use_windows_capture(self):
-        selected_method = self.config.get('capture')
+        selected_method = self._active_capture()
+        if selected_method == CHILD_SESSION and self.child_session_config:
+            self._use_child_session_capture()
+            return
+        self._leave_child_session()
         valid_methods = self.windows_capture_config.get('capture_method', [])
         if not selected_method or selected_method not in valid_methods:
              if valid_methods:
@@ -658,6 +808,14 @@ class DeviceManager:
     def start(self):
         self.handler.post(self.do_start, remove_existing=True, skip_if_running=True)
 
+    def get_local_overlay_source(self):
+        """Return the local Win32 capture window for overlay attachment, or None."""
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
+        if isinstance(self.capture_method, (BrowserCaptureMethod, ChildSessionCaptureMethod)):
+            return None
+        hwnd_window = self.hwnd_window
+        return None if getattr(hwnd_window, 'is_child_session', False) else hwnd_window
+
     def do_start(self, notify=True):
         logger.debug(f'do_start')
         preferred = self.get_preferred_device()
@@ -668,12 +826,15 @@ class DeviceManager:
                 communicate.adb_devices.emit(True)
             return
 
+        # Give the PC window tracker back first; the ChildSession capture swaps it out again.
+        self._leave_child_session()
+
         if preferred['device'] == 'windows':
             title = self.windows_capture_config.get('title')
             exe = self.windows_capture_config.get('exe')
             if not exe and not title and preferred.get('real_hwnd'):
                 exe = preferred.get('exe')
-                
+
             self.ensure_hwnd(title, exe,
                              hwnd_class=self.windows_capture_config.get('hwnd_class'),
                              top_hwnd_class=self.windows_capture_config.get('top_hwnd_class'))
@@ -689,6 +850,7 @@ class DeviceManager:
                     self.capture_method.close()
                 self.capture_method = BrowserCaptureMethod(
                     self.browser_config, self.exit_event, global_config=self.global_config)
+                communicate.overlay_source_changed.emit()
             if not isinstance(self.interaction, BrowserInteraction):
                 self.interaction = BrowserInteraction(self.capture_method)
 
@@ -698,12 +860,12 @@ class DeviceManager:
             preferred['connected'] = self.capture_method.connected()
         else:
             width, height = self.get_resolution()
-            if self.config.get('capture') == "windows":
+            if self._active_capture() == "windows":
                 self.ensure_hwnd(None, preferred.get('full_path'), width, height, preferred['player_id'])
                 logger.info(f'do_start use windows capture {self.hwnd_window.title}')
                 self.use_windows_capture()
             else:
-                if self.config.get('capture') == 'ipc':
+                if self._active_capture() == 'ipc':
                     if not isinstance(self.capture_method, NemuIpcCaptureMethod):
                         if self.capture_method is not None:
                             self.capture_method.close()
@@ -738,6 +900,30 @@ class DeviceManager:
 
         if notify:
             communicate.adb_devices.emit(True)
+
+    def _use_child_session_capture(self):
+        """The ChildSession capture: frames and window state come from the agent in the
+        child session, and tasks see its window instead of the host's (empty) one."""
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+        client = self.child_session_client()
+        if not isinstance(self.capture_method, ChildSessionCaptureMethod):
+            if self.capture_method is not None:
+                self.capture_method.close()
+            window = ChildSessionWindow(client, self.exit_event)
+            self.capture_method = ChildSessionCaptureMethod(client, window, self.exit_event)
+        if self.hwnd_window is not self.capture_method.hwnd_window:
+            if self.hwnd_window is not None and not isinstance(self.hwnd_window, ChildSessionWindow):
+                self._pc_hwnd_window = self.hwnd_window
+            self.hwnd_window = self.capture_method.hwnd_window
+        if self.interaction:
+            self.interaction.capture = self.capture_method
+
+    def _leave_child_session(self):
+        """Give the host window tracker back when the ChildSession capture is not in use."""
+        from ok.device.capture_methods.child_session import ChildSessionWindow
+        if isinstance(self.hwnd_window, ChildSessionWindow):
+            self.hwnd_window = self._pc_hwnd_window
+            self._pc_hwnd_window = None
 
     def update_resolution_for_hwnd(self):
         if self.hwnd_window is not None and self.hwnd_window.frame_aspect_ratio == 0 and self.adb_capture_config:
@@ -797,7 +983,7 @@ class DeviceManager:
 
     def device_connected(self):
         preferred = self.get_preferred_device()
-        if preferred['device'] == 'windows' or preferred['device'] == 'browser':
+        if preferred['device'] in ('windows', 'browser'):
             return True
         elif self.device is not None:
             try:
@@ -809,8 +995,7 @@ class DeviceManager:
 
     def get_exe_path(self, device):
         path = device.get('full_path')
-        if device.get(
-                'device') == 'windows' and self.windows_capture_config:
+        if device.get('device') == 'windows' and self.windows_capture_config:
             if not path or path == "none":
                 path = None
             if calculate := self.windows_capture_config.get(
@@ -906,12 +1091,13 @@ class DeviceManager:
 
             self.set_preferred_device(imei)
 
-            if 'interaction' in win_config:
-                self.set_interaction(win_config['interaction'])
+            # Capture first: it decides which interactions are allowed (ChildSession pairs them).
             if 'capture_method' in win_config:
                 self.set_capture(win_config['capture_method'])
             elif 'capture' in win_config:
                 self.set_capture(win_config['capture'])
+            if 'interaction' in win_config:
+                self.set_interaction(win_config['interaction'])
 
             if 'resolution' in win_config:
                 resolution = win_config['resolution']
@@ -1024,12 +1210,13 @@ class DeviceManager:
             
             self.set_preferred_device(imei)
             
-            if 'interaction' in win_config:
-                self.set_interaction(win_config['interaction'])
+            # Capture first: it decides which interactions are allowed (ChildSession pairs them).
             if 'capture_method' in win_config:
                 self.set_capture(win_config['capture_method'])
             else:
                 self.set_capture('windows')
+            if 'interaction' in win_config:
+                self.set_interaction(win_config['interaction'])
                 
             if 'resolution' in win_config:
                 resolution = win_config['resolution']
@@ -1070,7 +1257,7 @@ class DeviceManager:
                 self.set_interaction(adb_config['interaction'])
             if 'capture_method' in adb_config:
                 self.set_capture(adb_config['capture_method'])
-            elif self.config.get('capture') not in ('adb', 'ipc'):
+            elif self._active_capture() not in ('adb', 'ipc'):
                 self.set_capture('adb')
                 
             if self.packages:

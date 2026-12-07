@@ -2,14 +2,16 @@ import re
 import unicodedata
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
+from threading import RLock
+from time import monotonic, time
 
 import cv2
 import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
 from src.icons import TaskIcon as FluentIcon
-from src.interaction.BD2Interaction import InputTargetChanged
+from src.interaction.BD2Interaction import InputTargetChanged, UnsentInputRetry
+from src.tasks import run_history
 from src.tasks.BaseBD2Task import (
     FIEND_HUNT_REWARD_TITLE,
     GOLDEN_ARENA_REWARD_TITLE,
@@ -17,25 +19,39 @@ from src.tasks.BaseBD2Task import (
     RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS,
     BaseBD2Task,
 )
+from src.tasks.challenge_page import (
+    CHALLENGE_CLICK_ATTEMPTS,
+    CHALLENGE_CLICK_RETRY_SECONDS,
+    CHALLENGE_TITLE,
+    challenge_row,
+    open_challenge_row,
+    read_screen,
+    return_from_challenge,
+)
 from src.tasks.map_trade.models import MatchResult, TemplateSpec
+from src.tasks.pvp_background import (
+    BACKGROUND_INDICATOR_FALLBACK_POINT,
+    BACKGROUND_INDICATOR_ROI,
+    can_claim_background,
+    format_background_progress,
+    is_mirror_wars_repeat_result,
+    parse_background_indicator,
+    stop_auto_battle_cancel_point,
+)
+from src.tasks.pvp_battle_menu import BACKGROUND, FREE, START_BUTTON, BattleMenu, is_pvp_formation
 from src.tasks.run_history import BEIJING_TZ, pvp_settlement_end_ts
 from src.utils import task_vision
 from src.utils.calibration import FHD_1080, HD_720, QHD_1440
 from src.utils.cartridge_quick_switch import (
-    BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
     BATTLE_GAMEPLAY_CATEGORY_LABEL,
-    BATTLE_GAMEPLAY_CATEGORY_OCR_ROI,
-    BATTLE_GAMEPLAY_CATEGORY_POINT,
-    FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS,
     GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO,
     QUICK_SWITCH_SEARCH_REGIONS,
-    RECENT_CATEGORY_LABEL,
-    STORY_CATEGORY_LABEL,
-    category_highlight_ratio,
 )
 from src.utils.home_confirmation import (
     HOME_DIMMED_P95_THRESHOLD_DEFAULT,
     HOME_GACHA_OCR_REFERENCE_ROI,
+    home_popup_kind,
+    home_popup_target,
 )
 from src.utils.image_utils import (
     reference_roi_frame,
@@ -52,7 +68,6 @@ ENTRY_REFERENCE_HEIGHT = QHD_1440.height
 # 参考系约定：*_SCREEN_* 常量与 *_CLICK_REFERENCE 由 _click_screen_reference /
 # _screen_reference_* 按 2560×1440（QHD_1440）归一；带 OCR_REFERENCE_ROI 且经
 # _mf_roi 消费的常量是 1280×720（HD_720）参考；其余 *_REFERENCE_* 为 1920×1080。
-FREE_AP_SWITCH_SCREEN_ROI = (1680, 535, 120, 55)  # 2560×1440 参考
 PVP_RESULT_SCREEN_ROI = (932, 368, 699, 704)  # 2560×1440 参考
 PVP_RESULT_CLOSE_SCREEN_POINT = (1585, 410)  # 2560×1440 参考
 PVP_FAILURE_LEAVE_REFERENCE_ROI = (696, 952, 535, 87)  # 1920×1080 参考
@@ -62,7 +77,6 @@ PVP_SUCCESS_LEAVE_REFERENCE_ROI = (1594, 987, 240, 66)  # 1920×1080 参考
 # effects status icon instead of leaving the hub.
 PVP_BACK_HOME_REFERENCE_POINT = (1797, 63)  # 1920×1080 参考
 PVP_HUB_NOTICE_SCREEN_ROI = (1381, 865, 62, 45)  # 2560×1440 参考
-PVP_CARTRIDGE_SLOT_POINT = (152 / REFERENCE_WIDTH, 970 / REFERENCE_HEIGHT)
 PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
 # Reference ROI for the multiplier value in the main auto-battle popup. The value
 # sits directly left of the settings gear (reference x ≈ 868 at 1280x720); the ROI
@@ -71,9 +85,7 @@ PVP_AUTO_BATTLE_SCREEN_ROI = (1470, 910, 170, 150)
 PVP_MULTIPLIER_OCR_REFERENCE_ROI = (800, 213, 65, 33)  # 1280×720 参考
 PVP_AUTO_BATTLE_CLICK_REFERENCE = (2026, 1291)  # 2560×1440 参考
 PVP_STAGE_CLICK_REFERENCE_OFFSET = (0, -75)  # 1920×1080 参考位移
-PVP_BATTLE_START_SCREEN_POINT = (1389, 1082)  # 2560×1440 参考
 PVP_BATTLE_START_SCREEN_ROI = (1185, 1040, 415, 85)
-PVP_FREE_AP_SWITCH_SCREEN_POINT = (1732, 557)  # 2560×1440 参考
 PVP_FREE_AP_BALANCE_SCREEN_ROI = (2040, 48, 380, 60)  # 2560×1440 参考
 PVP_AUTO_BATTLE_CANCEL_SCREEN_ROI = (970, 1040, 203, 85)
 PVP_FORMATION_LABEL_SCREEN_ROI = (190, 1245, 185, 84)
@@ -83,7 +95,6 @@ PVP_MULTIPLIER_40_OPTION_SCREEN_POINT = (1584, 715)  # 2560×1440 参考
 PVP_MULTIPLIER_1_OPTION_SCREEN_POINT = (980, 712)  # 2560×1440 参考
 PVP_MULTIPLIER_PLUS_SCREEN_POINT = (1657, 850)  # 2560×1440 参考
 PVP_MULTIPLIER_CONFIRM_SCREEN_POINT = (1383, 1007)  # 2560×1440 参考
-PVP_MAX_BATTLE_COUNT_SCREEN_POINT = (1650, 850)  # 2560×1440 参考
 PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI = (327, 165, 417, 156)  # 1280×720 参考
 PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI = (50, 576, 203, 69)  # 1280×720 参考
 PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI = (451, 101, 379, 184)  # 1280×720 参考
@@ -99,15 +110,14 @@ PVP_AUTO_BATTLE_MENU_VERIFY_SECONDS = 3.5
 # 做"点击→确认→失败重试"兜底，BUG-20260908-04 起舞台点击同样适用
 # （使者不在台上时首击会被当作移动指令）；确认窗口见各调用点。
 PVP_CLICK_VERIFY_ATTEMPTS = 3
+BACKGROUND_STAGE = "后台自动战斗"
+QUICK_ROUTE = "快速切换卡带"
+CHALLENGE_ROUTE = "挑战玩法直达"
+_BACKGROUND_LOCK = RLock()
 # A real promotion flow shows the confirm text while the page is still fading
 # in. Waiting for a fresh frame avoids clicking a stale/transient OCR result.
 PVP_RANK_CONFIRM_SETTLE_SECONDS = 1.5
 PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS = 2.0
-QUICK_SWITCH_PAGE_PATTERNS = (
-    RECENT_CATEGORY_LABEL,
-    STORY_CATEGORY_LABEL,
-    BATTLE_GAMEPLAY_CATEGORY_LABEL,
-)
 HOME_GACHA_OCR_ROI = HOME_GACHA_OCR_REFERENCE_ROI
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
@@ -137,6 +147,8 @@ class PVPTask(BaseBD2Task):
         "PVP 自动战斗 OCR",
         "PVP 自动战斗点击",
         "PVP 免费AP",
+        "PVP 后台进度",
+        "PVP 后台战报",
         "PVP 倍率 OCR",
         "PVP 开始战斗 OCR",
         "PVP 战斗中 OCR",
@@ -168,7 +180,8 @@ class PVPTask(BaseBD2Task):
         self.icon = FluentIcon.GAME
         self.group_name = "日常/周常"
         self.group_icon = FluentIcon.CALENDAR
-        self.visible = True
+        # 随「每日结算」在日常页统一编排与配置，任务页隐藏独立入口但保留注册供批次与后台巡检调用。
+        self.visible = False
         self._templates: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
         self._missing_template_names: set[str] = set()
         self._match_error_names: set[str] = set()
@@ -201,8 +214,18 @@ class PVPTask(BaseBD2Task):
                 "loading 出现等待秒数": 6.0,
                 "loading 消失等待秒数": 35.0,
                 "允许使用非免费鸡尾酒": False,
+                "挑战玩法余量预检": True,
+                "PVP 入口": CHALLENGE_ROUTE,
+                "PVP 后台模式": False,
+                "等待后台完成再结束": True,
+                "后台 PVP 最长等待分钟": 30,
             }
         )
+        self.config_type["竞技场战斗倍数"] = {"min": 1, "max": 40, "step": 1}
+        self.config_type["PVP 入口"] = {
+            "type": "drop_down", "options": [CHALLENGE_ROUTE, QUICK_ROUTE],
+        }
+        self.config_type["后台 PVP 最长等待分钟"] = {"min": 1, "max": 120, "step": 1}
         self.config_description.update(
             {
                 "竞技场战斗倍数": (
@@ -211,6 +234,9 @@ class PVPTask(BaseBD2Task):
                     "开战提示 AP 不足时降到 1 倍重试。"
                 ),
                 "PVP OCR 阈值": "镜中之战流程 OCR 使用的最低可信度。",
+                "PVP 入口": "默认从每日结算的挑战玩法直达，未确认入场时回退快速切换卡带。",
+                "PVP 后台模式": "仅用免费鸡尾酒，开战回到主页后继续一键日常。",
+                "等待后台完成再结束": "单独运行时等待后台战斗结果。",
                 "PVP 结算基准等待分钟": "1 倍自动战斗结算最长等待时间，实际等待为该值除以倍率。",
                 "PVP 返回箱庭等待秒数": "离开结算后等待回到 PVP 箱庭的最长时间。",
                 "PVP 返回主页等待秒数": "从 PVP 箱庭返回主页后的主页确认最长时间。",
@@ -238,6 +264,20 @@ class PVPTask(BaseBD2Task):
             self.log_info("镜中之战已禁用。")
             return True
 
+        observed = self.poll_background_pvp()
+        record = run_history.read_stage(self, BACKGROUND_STAGE)
+        if record.get("state") == "pending":
+            return self._finish_background_run()
+        if observed == "running":
+            self.info_set("状态", "游戏内已有后台战斗，本次不重复开战。")
+            return True
+        if observed == "pending":
+            self.info_set("状态", "后台战报尚未核验，本次不重复开战。")
+            return False
+        if (record.get("scope") == str(run_history.day_start_ts())
+                and record["evidence"].get("phase") in ("done", "verified", "balance_verified")):
+            self.info_set("状态", "今日后台镜中之战已完成。")
+            return True
         if self._skip_weekly_settlement():
             return True
 
@@ -246,7 +286,28 @@ class PVPTask(BaseBD2Task):
         self.info_set("目标倍率", target_multiplier)
         self.log_info(f"镜中之战：目标倍率 {target_multiplier}。")
 
-        if not self._ensure_pvp_hub():
+        self._direct_formation = False
+        direct = self.config.get("PVP 入口", CHALLENGE_ROUTE) == CHALLENGE_ROUTE
+        landing = None
+        if direct or self.config.get("挑战玩法余量预检", True):
+            row = open_challenge_row(self, "镜中之战")
+            if row and row.balance == 0 and not self._allow_paid_cocktail():
+                if not return_from_challenge(self):
+                    return False
+                self.info_set("PVP 鸡尾酒耗尽", True)
+                self.info_set("PVP 跳过原因", "免费鲜血鸡尾酒已耗尽")
+                self.info_set("状态", "挑战玩法确认免费鲜血鸡尾酒已耗尽，已跳过。")
+                return True
+            if direct and row:
+                landing = self._enter_pvp_from_challenge()
+                self._direct_formation = landing == "formation"
+            if landing is None and not return_from_challenge(self):
+                return False
+            if direct and landing is None:
+                self.log_info("镜中之战：挑战玩法直达未确认入场，回退快速切换卡带。")
+        if landing == "hub":
+            self._clear_pvp_hub_notice_if_present()
+        if landing is None and not self._ensure_pvp_hub():
             if self._skip_weekly_settlement():
                 return self._return_home_after_settlement()
             self.info_set("状态", "镜中之战失败：未能进入 PVP 箱庭。")
@@ -260,6 +321,8 @@ class PVPTask(BaseBD2Task):
             start_state, current_multiplier = self._start_auto_battle(current_multiplier)
         if start_state == "settlement":
             return self._return_home_after_settlement()
+        if start_state == "background":
+            return self._finish_background_run()
         if start_state == "free_ap_unavailable":
             # 免费鸡尾酒不可用时按「跳过」处理，避免整个一键日常在此中止。
             return True
@@ -308,6 +371,278 @@ class PVPTask(BaseBD2Task):
         self.info_set("状态", "镜中之战结算期间返回主页失败。")
         return False
 
+    def _enter_pvp_from_challenge(self) -> str | None:
+        for _ in range(CHALLENGE_CLICK_ATTEMPTS):
+            def enter():
+                view = read_screen(self, self.capture_frame())
+                if not view.find(CHALLENGE_TITLE, (.07, .005, .26, .065))[1]:
+                    return True
+                row = challenge_row(view, "镜中之战")
+                if not row or view.paid or (row.balance == 0 and not self._allow_paid_cocktail()):
+                    return False
+                return self.operate_click(
+                    *row.go_point, after_sleep=CHALLENGE_CLICK_RETRY_SECONDS,
+                    name="镜中之战 立刻前往",
+                )
+
+            if self.click_relocating_unsent(enter) is False:
+                return None
+            view = read_screen(self, self.capture_frame())
+            if not view.find(CHALLENGE_TITLE, (.07, .005, .26, .065))[1]:
+                return self._wait_direct_landing()
+        return None
+
+    def _wait_direct_landing(self) -> str | None:
+        landing = "hub"
+
+        def formation_ready(frame):
+            nonlocal landing
+            if frame is not None and is_pvp_formation(read_screen(self, frame)):
+                landing = "formation"
+                return True
+            return False
+
+        if self._wait_for_pvp_hub_clearing_overlays(
+            float(self.config.get("PVP 入场等待秒数", 30)),
+            phase="PVP 直达入场", diagnostic="pvp_direct_entry_failed",
+            entry_ready=formation_ready,
+        ):
+            return landing
+        return None
+
+    def _exit_direct_scene(self, frame):
+        view = read_screen(self, frame)
+        if view.find(CHALLENGE_TITLE, (.07, .005, .26, .065))[1]:
+            return self.operate_click(.09, .046, after_sleep=.6) is not False
+        if is_pvp_formation(view):
+            arrow = self._formation_return_arrow(frame)
+            if arrow:
+                self._click_frame_point(frame, arrow, after_sleep=.8)
+                return True
+        if self._passes(self._match(frame, PVP_MEDALS_TEMPLATE), PVP_MEDALS_TEMPLATE):
+            return self._click_pvp_home(frame)
+        return False
+
+    def background_pvp_pending(self) -> bool:
+        return run_history.read_stage(self, BACKGROUND_STAGE).get("state") == "pending"
+
+    def _save_background(self, record, phase, **evidence):
+        with _BACKGROUND_LOCK:
+            current = run_history.read_stage(self, BACKGROUND_STAGE)
+            if current.get("state") != "pending" or current != record:
+                return
+            terminal = phase in ("done", "verified", "balance_verified", "not_started")
+            state = "done" if terminal else "pending"
+            run_history.save_stage(self, BACKGROUND_STAGE, state, scope=record["scope"],
+                                   evidence={**record["evidence"], **evidence, "phase": phase})
+
+    def note_background_result(self, count) -> None:
+        record = run_history.read_stage(self, BACKGROUND_STAGE)
+        if (record.get("state") == "pending" and type(count) is int and count > 0
+                and count == record["evidence"].get("count")):
+            self._save_background(record, "verified")
+
+    def _observe_background_balance(self, record):
+        if record.get("evidence", {}).get("phase") == "partial":
+            return True
+        if record["scope"] != str(run_history.day_start_ts()):
+            # Refresh can replenish cocktails. Only a result or the lobby indicator is evidence.
+            return self.prepare_home("PVP 后台核对")
+        row = open_challenge_row(self, "镜中之战")
+        if not return_from_challenge(self):
+            return False
+        if row and record["scope"] == str(run_history.day_start_ts()):
+            evidence = record["evidence"]
+            before = evidence["balance"]
+            if (type(before) is int
+                    and row.balance == before - evidence["count"] * evidence["multiplier"]):
+                self._save_background(record, "balance_verified")
+        return True
+
+    def _read_background_indicator(self, frame):
+        boxes = self._quick_vision().ocr_boxes(
+            frame, "PVP 后台进度", relative_roi=BACKGROUND_INDICATOR_ROI, ocr_scale=2,
+        )
+        text = " ".join(str(box.name) for box in boxes if getattr(box, "name", ""))
+        indicator = parse_background_indicator(text)
+        targets = [box for box in boxes if parse_background_indicator(str(box.name))]
+        if len(targets) == 1:
+            box = targets[0]
+            h, w = frame.shape[:2]
+            point = ((box.x + box.width / 2) / w, (box.y + box.height / 2) / h)
+        else:
+            point = BACKGROUND_INDICATOR_FALLBACK_POINT
+        return indicator, point
+
+    def _background_home(self, frame):
+        self._check_home_center = True
+        return self._read_home_confirmation_signals(frame, "PVP 后台巡检")[0]
+
+    def poll_background_pvp(self, *, allow_claim=True):
+        frame = self.capture_frame()
+        if frame is None or not self._background_home(frame):
+            return "unavailable"
+        indicator, _ = self._read_background_indicator(frame)
+        if indicator is None:
+            return "missing"
+        record = run_history.read_stage(self, BACKGROUND_STAGE)
+        pending = record.get("state") == "pending"
+        expected = record.get("evidence", {}).get("count")
+        if pending and indicator.total not in (None, expected):
+            self.info_set("PVP 后台进度", "进行中（次数未读清）")
+            return "running"
+        self.info_set("PVP 后台进度", format_background_progress(indicator, expected))
+        if indicator.status == "running":
+            if pending:
+                self._save_background(record, "running", done_count=indicator.done,
+                                      observed_total=indicator.total)
+            return "running"
+        if not allow_claim:
+            return "pending"
+        result = self._claim_background_result(record if pending else None)
+        return "done" if result == "verified" else "pending"
+
+    def _claim_background_result(self, record=None):
+        """Open only a twice-confirmed completed icon; persist success after closing the report."""
+        expected = record.get("evidence", {}).get("count") if record else None
+        for _ in range(2):
+            previous = None
+            for look in range(2):
+                if look:
+                    self.sleep(.4)
+                frame = self.capture_frame()
+                if frame is None or not self._background_home(frame):
+                    return "not_opened"
+                indicator, point = self._read_background_indicator(frame)
+                if not can_claim_background(indicator, expected):
+                    return "not_opened"
+                if previous and previous.total != indicator.total:
+                    return "not_opened"
+                previous = indicator
+            sent = self.click_relocating_unsent(
+                lambda: self._click_completed_background_icon(expected)
+            )
+            if sent is False:
+                return "not_opened"
+            deadline = monotonic() + 6.0
+            while monotonic() < deadline:
+                frame = self.capture_frame()
+                boxes = self._quick_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
+                text = normalize_ocr_text(" ".join(box.name for box in boxes))
+                # A different background mode may rotate into the shared icon.
+                h, w = frame.shape[:2]
+                stop_state, cancel = stop_auto_battle_cancel_point(boxes, w, h)
+                if stop_state != "absent":
+                    if cancel:
+                        self.operate_click(*cancel, after_sleep=.5,
+                                           name="取消停止后台战斗", require_fresh_target=True)
+                        return "aborted_stop_dialog"
+                    self.sleep(.5)
+                    continue
+                if home_popup_kind(text) == "反复战斗结果":
+                    return self._close_background_report(record, frame, boxes, text)
+                self.sleep(.5)
+        return "not_opened"
+
+    def _click_completed_background_icon(self, expected_total=None):
+        frame = self.capture_frame()
+        if frame is None or not self._background_home(frame):
+            return False
+        indicator, point = self._read_background_indicator(frame)
+        if not can_claim_background(indicator, expected_total):
+            return False
+        return self.operate_click(*point, after_sleep=.5, require_fresh_target=True,
+                                  name="PVP 后台完成图标")
+
+    def _close_background_report(self, record, frame, boxes, text):
+        _, count, summary = home_popup_target("反复战斗结果", frame, boxes)
+        mirror = is_mirror_wars_repeat_result(text)
+        expected = record.get("evidence", {}).get("count") if record else None
+        closed = False
+        home_frames = 0
+        clicks = 0
+        deadline = monotonic() + 8.0
+        while monotonic() < deadline:
+            if home_popup_kind(text) == "反复战斗结果":
+                home_frames = 0
+                point, _, _ = home_popup_target("反复战斗结果", frame, boxes)
+                if point and clicks < 3:
+                    self.operate_click(*point, after_sleep=.5, require_fresh_target=True,
+                                       name="关闭后台战报")
+                    clicks += 1
+            elif self._background_home(frame):
+                home_frames += 1
+                if home_frames >= 2:
+                    closed = True
+                    break
+            else:
+                home_frames = 0
+            self.sleep(.4)
+            frame = self.capture_frame()
+            boxes = self._quick_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
+            text = normalize_ocr_text(" ".join(box.name for box in boxes))
+        if not closed:
+            return "close_failed"
+        self.info_set("PVP 后台战报", summary or "战报次数未读清")
+        if not mirror:
+            return "other_mode"
+        if record:
+            if type(count) is not int or count != expected:
+                self._save_background(record, "partial", result_count=count, summary=summary)
+                return "partial"
+            self._save_background(record, "verified", result_count=count, summary=summary)
+        return "verified"
+
+    def _finish_background_run(self):
+        pending = self.background_pvp_pending()
+        self.info_set("状态", "PVP 后台进行中" if pending else "后台战斗已完成")
+        if (getattr(self, "_daily_batch_active", False)
+                or not self.config.get("等待后台完成再结束", True)):
+            return True
+        return self.wait_background_pvp()
+
+    def wait_background_pvp(self, max_wait=None, *, on_progress=None) -> bool:
+        """Wait for persisted work, including an interrupted start. max_wait is in seconds."""
+        if not self.background_pvp_pending():
+            return True
+        if max_wait is None:
+            max_wait = float(self.config.get("后台 PVP 最长等待分钟", 30)) * 60
+        started = monotonic()
+        deadline = started + max(0, max_wait)
+        home_recovered = False
+        missing_frames = 0
+        while self.background_pvp_pending():
+            state = self.poll_background_pvp()
+            if on_progress:
+                progress = self.info.get("PVP 后台进度") if state == "running" else None
+                minutes = int((monotonic() - started) // 60)
+                on_progress(f"等待后台 PVP（{progress or '进度未读清'}，已等待 {minutes} 分钟）")
+            record = run_history.read_stage(self, BACKGROUND_STAGE)
+            if record.get("state") != "pending":
+                break
+            missing_frames = missing_frames + 1 if state == "missing" else 0
+            if missing_frames >= 3:
+                if not self._observe_background_balance(record):
+                    return False
+                if self.background_pvp_pending():
+                    self.info_set("状态", "后台 PVP 图标消失且余额未吻合，可能已中断")
+                    return False
+            elif state == "running":
+                self.info_set("状态", f"PVP 后台进行中 {self.info.get('PVP 后台进度', '')}")
+            elif state == "unavailable" and not home_recovered and monotonic() < deadline:
+                home_recovered = True
+                if not self.prepare_home("PVP 后台等待"):
+                    return False
+            if not self.background_pvp_pending():
+                break
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                self.info_set("状态", "后台 PVP 未确认完成")
+                return False
+            self.sleep(min(10, remaining))
+        self.info_set("状态", "后台战斗已完成")
+        return True
+
     def _ensure_pvp_hub(self) -> bool:
         self.info_set("当前阶段", "确认镜中之战")
         if self._wait_for_template(
@@ -347,15 +682,13 @@ class PVPTask(BaseBD2Task):
             return False
 
         self.info_set("当前阶段", "选择战斗玩法游戏卡带")
-        self.sleep(0.5)
-        self.operate_click(*BATTLE_GAMEPLAY_CATEGORY_POINT, after_sleep=0.0)
         if not self._wait_for_battle_gameplay_category():
             self.log_info("镜中之战：点击后未确认战斗玩法游戏卡带类别高亮。")
             return False
 
         self.info_set("当前阶段", "选择 PVP 卡带1号位")
-        self.sleep(FIXED_CARTRIDGE_SLOT_PRE_CLICK_DELAY_SECONDS)
-        self.operate_click(*PVP_CARTRIDGE_SLOT_POINT, after_sleep=0.0)
+        if not self.quick_switch_panel().fixed_slot(BATTLE_GAMEPLAY_CATEGORY_LABEL, 1):
+            return False
 
         if self._wait_for_pvp_hub_after_cart(
             timeout=float(self.config.get("PVP 入场等待秒数", 30.0)),
@@ -365,67 +698,15 @@ class PVPTask(BaseBD2Task):
 
         return False
 
-    def _wait_for_battle_gameplay_category(self, interval: float = 0.5) -> bool:
-        end_at = monotonic() + float(self.config.get("玩法类别高亮确认秒数", 3.0))
-        last_text = ""
-        last_highlight_ratio = 0.0
-        while monotonic() <= end_at:
-            frame = self.capture_frame()
-            text = self._ocr_text(
-                frame,
-                name="战斗玩法游戏卡带",
-                roi=BATTLE_GAMEPLAY_CATEGORY_OCR_ROI,
-            )
-            last_text = text or last_text
-            last_highlight_ratio = category_highlight_ratio(
-                frame,
-                BATTLE_GAMEPLAY_CATEGORY_HIGHLIGHT_REGION,
-            )
-            self.info_set("战斗玩法游戏卡带 OCR", text or "-")
-            self.info_set("战斗玩法类别高亮", f"{last_highlight_ratio:.3f}")
-            if (
-                self._matches_any(text, [BATTLE_GAMEPLAY_CATEGORY_LABEL])
-                and last_highlight_ratio
-                >= float(
-                    self.config.get(
-                        "玩法类别高亮像素比例",
-                        GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO,
-                    )
-                )
-            ):
-                return True
-            self.sleep(interval)
+    def _wait_for_battle_gameplay_category(self):
+        timeout = float(self.config.get("玩法类别高亮确认秒数", 3.0))
+        return self.quick_switch_panel().select(BATTLE_GAMEPLAY_CATEGORY_LABEL, timeout)
 
-        self.log_info(
-            "镜中之战：未确认战斗玩法游戏卡带类别高亮，"
-            f"highlight={last_highlight_ratio:.3f}, OCR={last_text or '-'}。"
-        )
-        return False
-
-    def _wait_for_quick_switch_page(self, interval: float = 0.5) -> bool:
+    def _wait_for_quick_switch_page(self):
         self.info_set("当前阶段", "确认卡带选择页")
-        end_at = monotonic() + float(self.config.get("卡带选择页确认等待秒数", 10.0))
-        last_text = ""
-        while monotonic() <= end_at:
-            frame = self.capture_frame()
-            text = self._ocr_text(frame, name="卡带选择页")
-            last_text = text or last_text
-            match_count = self._ocr_pattern_match_count(text, list(QUICK_SWITCH_PAGE_PATTERNS))
-            self.info_set("卡带选择页 OCR", text or "-")
-            self.info_set(
-                "卡带选择页 OCR 命中",
-                f"{match_count}/{len(QUICK_SWITCH_PAGE_PATTERNS)}",
-            )
-            if match_count == len(QUICK_SWITCH_PAGE_PATTERNS):
-                return True
-            self.sleep(interval)
-
-        self.info_set("卡带选择页 OCR", last_text or "-")
-        self.log_info(
-            "镜中之战：点击快速切换按钮后未确认卡带选择页，"
-            f"OCR={last_text or '-'}。"
-        )
-        return False
+        return bool(self.quick_switch_panel().wait_page(
+            float(self.config.get("卡带选择页确认等待秒数", 10.0)),
+        ))
 
     def _wait_for_cartridge_home(self, interval: float = 0.35) -> bool:
         self.info_set("当前阶段", "确认主页")
@@ -447,11 +728,13 @@ class PVPTask(BaseBD2Task):
         phase: str,
         diagnostic: str,
         interval: float = 0.5,
+        entry_ready=None,
     ) -> bool:
         """Clear paired special-page controls before accepting a stable PVP hub."""
         end_at = monotonic() + max(0.0, timeout)
         presses: dict[str, int] = {}
         pressed_at: dict[str, float] = {}
+        input_retry = UnsentInputRetry()
         candidate = None
         action_count = 0
         last_text = ""
@@ -504,16 +787,20 @@ class PVPTask(BaseBD2Task):
                             else PVP_RANK_PAGE_AFTER_CLICK_SECONDS
                         )
                         try:
-                            self.operate_click(
+                            input_retry.call(
+                                self.operate_click,
                                 max(0.0, min(1.0, point[0] / max(1, frame_width))),
                                 max(0.0, min(1.0, point[1] / max(1, frame_height))),
                                 after_sleep=after_sleep,
                                 require_fresh_target=True,
                             )
-                        except InputTargetChanged:
+                        except InputTargetChanged as error:
+                            if not input_retry.allow(error):
+                                raise
                             candidate = None
                             self.sleep(interval)
                             continue
+                        input_retry = UnsentInputRetry()
                         presses[action_name] = presses.get(action_name, 0) + 1
                         pressed_at[action_name] = now
                         action_count += 1
@@ -526,6 +813,8 @@ class PVPTask(BaseBD2Task):
                 continue
 
             candidate = None
+            if entry_ready is not None and entry_ready(frame):
+                return True
             self.info_set("当前阶段", "确认 PVP 箱庭")
             hub = self._match(frame, PVP_MEDALS_TEMPLATE)
             last_hub_score = hub.score
@@ -583,6 +872,8 @@ class PVPTask(BaseBD2Task):
     def _start_auto_battle(self, multiplier: int) -> tuple[str, int]:
         if self._skip_weekly_settlement():
             return "settlement", multiplier
+        if getattr(self, "_direct_formation", False):
+            return self._submit_auto_battle(multiplier)
         self.info_set("当前阶段", "寻找 PVP 舞台")
         if not self._click_pvp_stage_once(12.0):
             self._recover_stage_position()
@@ -690,52 +981,71 @@ class PVPTask(BaseBD2Task):
     def _submit_auto_battle(self, multiplier):
         if not self._open_battle_menu():
             return "failed", multiplier
-        balance = None
-        if self._allow_paid_cocktail():
-            # 允许消耗背包内的非免费鸡尾酒：不再强制勾住「仅用免费鸡尾酒」。
-            self._ensure_free_ap_disabled()
-        else:
-            balance = self._confirm_free_ap_balance()
-            if balance == 0:
-                return self._skip_cocktail_battle("免费鲜血鸡尾酒已耗尽", depleted=True), multiplier
-            if balance is not None and balance < multiplier:
-                multiplier = balance
-                self.info_set("目标倍率", multiplier)
-                self.log_info(
-                    f"镜中之战：免费鲜血鸡尾酒剩余 {balance}，按 {multiplier} 倍执行。"
-                )
-            if not self._ensure_free_ap_enabled():
-                return self._skip_cocktail_battle("未能开启仅用免费鸡尾酒"), multiplier
-        if not self._ensure_multiplier(multiplier):
-            return "failed", multiplier
-        self._select_max_battle_count()
+        background = bool(self.config.get("PVP 后台模式"))
+        free_only = not self._allow_paid_cocktail()
+        balance = self._confirm_free_ap_balance() if free_only else None
+        if free_only and not balance:
+            reason = "免费鲜血鸡尾酒已耗尽" if balance == 0 else "免费鲜血鸡尾酒余额未确认"
+            return self._skip_cocktail_battle(reason, depleted=balance == 0), multiplier
+        if balance is not None:
+            multiplier = min(balance, multiplier)
+            self.info_set("目标倍率", multiplier)
 
-        start_roi = self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI)
         for attempt in range(2):
+            if not self._ensure_menu_switch(BACKGROUND, background):
+                return self._skip_cocktail_battle("后台模式开关未确认"), multiplier
+            if not self._ensure_menu_switch(FREE, free_only):
+                return self._skip_cocktail_battle("免费鸡尾酒开关未确认"), multiplier
+            if not self._ensure_multiplier(multiplier):
+                return "failed", multiplier
+            if not self._select_max_battle_count():
+                return self._skip_cocktail_battle("最大战斗次数按钮未确认"), multiplier
             if self._skip_weekly_settlement():
                 return "settlement", multiplier
+            menu = self._read_battle_menu()
+            point, count = menu.start_point(multiplier), menu.count
+            if (not point or not count or not menu.controls_match(free_only, background)
+                    or (free_only and (menu.free_balance() != balance
+                                       or count * multiplier > balance))):
+                reason = "开战前的开关、次数、倍率或余额未确认"
+                return self._skip_cocktail_battle(reason), multiplier
+
             self.info_set("当前阶段", "点击战斗开始")
-            menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
-            frame = self.capture_frame()
-            menu = self._ocr_text(frame, name="PVP 提交前菜单", roi=menu_roi)
-            if "鲜血鸡尾酒" not in normalize_ocr_text(menu):
-                self._save_flow_diagnostic("pvp_battle_start_uncertain")
+            if background:
+                with _BACKGROUND_LOCK:
+                    if self.background_pvp_pending():
+                        return "failed", multiplier
+                    run_history.save_stage(self, BACKGROUND_STAGE, "pending",
+                                           scope=str(run_history.day_start_ts()),
+                                           evidence={"phase": "armed", "count": count,
+                                                     "multiplier": multiplier, "balance": balance,
+                                                     "started": time()})
+                    record = run_history.read_stage(self, BACKGROUND_STAGE)
+            try:
+                sent = self.operate_click(*point, after_sleep=.8, require_fresh_target=True)
+            except InputTargetChanged as error:
+                if not error.input_not_dispatched:
+                    raise
+                if background:
+                    self._save_background(record, "not_started")
+                if not attempt and (not free_only or self._confirm_free_ap_balance() == balance):
+                    self.info_set("输入恢复", "开战点击未发送，重新核对设置")
+                    continue
+                return self._skip_cocktail_battle("开战点击未发送"), multiplier
+            if sent is False:
+                if background:
+                    self._save_background(record, "not_started")
                 return "failed", multiplier
-            if not self._click_ocr_pattern_center(
-                [r"^(战斗开始|开始战斗)$"], "PVP 战斗开始", start_roi, after_sleep=2.0, frame=frame,
-            ):
-                self._click_screen_reference(*PVP_BATTLE_START_SCREEN_POINT, after_sleep=2.0)
+            if background:
+                if not self.prepare_home("PVP 后台开战", recover=False, timeout=15):
+                    return "failed", multiplier
+                self._save_background(record, "running")
+                return "background", multiplier
+
             state = self._wait_battle_start_or_ap_shortage(multiplier)
             if state not in ("popup_stuck", "formation"):
                 return state, multiplier
-            if attempt or balance is None or self._allow_paid_cocktail():
-                break
-            if state == "formation" and not self._open_battle_menu():
-                break
-            if (self._confirm_free_ap_balance() != balance or not self._ensure_free_ap_enabled()
-                    or not self._ensure_multiplier(multiplier)):
-                break
-            self._select_max_battle_count()
+            break
         self._save_flow_diagnostic("pvp_battle_start_uncertain")
         return "failed", multiplier
 
@@ -805,7 +1115,7 @@ class PVPTask(BaseBD2Task):
                             frame, name="PVP 开战按钮复核",
                             roi=self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI),
                         )
-                        if self._matches_any(button, [r"^(战斗开始|开始战斗)$"]):
+                        if re.fullmatch(START_BUTTON, normalize_ocr_text(button)):
                             state = "popup_stuck"
                     elif "自动战斗" in ap_text and self._formation_return_arrow(frame) is not None:
                         state = "formation"
@@ -830,42 +1140,29 @@ class PVPTask(BaseBD2Task):
         return "failed"
 
     def _allow_paid_cocktail(self) -> bool:
-        return bool(self.config.get("允许使用非免费鸡尾酒", False))
-
-    def _ensure_free_ap_disabled(self) -> bool:
-        """允许使用非免费鸡尾酒时，确认「仅用免费」开关没有勾住。
-
-        关不掉也不中止：开关可能被游戏禁用，继续按当前状态尝试战斗，
-        AP 不足由 ``_wait_battle_start_or_ap_shortage`` 正常收尾。
-        """
-        self.info_set("当前阶段", "确认允许使用非免费鸡尾酒")
-        for _attempt in range(1, PVP_CLICK_VERIFY_ATTEMPTS + 1):
-            if not self._free_ap_switch_on():
-                self.info_set("PVP 免费AP", "未开启（允许非免费）")
-                return True
-            self._click_screen_reference(
-                *PVP_FREE_AP_SWITCH_SCREEN_POINT,
-                after_sleep=1.0,
-            )
-        if not self._free_ap_switch_on():
-            self.info_set("PVP 免费AP", "未开启（允许非免费）")
-            return True
-        self.info_set("PVP 免费AP", "仍开启")
-        self.log_info("镜中之战：仅用免费鸡尾酒开关未能关闭，按当前状态继续战斗。")
-        return False
+        return bool(self.config.get("允许使用非免费鸡尾酒") and not self.config.get("PVP 后台模式"))
 
     def _skip_cocktail_battle(self, reason: str, *, depleted: bool = False) -> str:
         """Cancel the automatic battle menu and confirm home before recording a skip."""
         self.info_set("当前阶段", "跳过并尝试返回主页")
         self.log_info(f"镜中之战：{reason}，跳过本次自动战斗。")
         self._auto_return_home_cooldown_until = 0.0
-        try:
-            recovered = self._leave_unstarted_battle()
-        except (TaskDisabledException, FinishedException):
-            raise
-        except Exception as exc:
-            self.log_warning(f"镜中之战：返回主页异常：{exc}")
+        unsent = UnsentInputRetry()
+        for attempt in range(3):
+            try:
+                recovered = unsent.call(self._leave_unstarted_battle)
+                break
+            except (TaskDisabledException, FinishedException):
+                raise
+            except InputTargetChanged as exc:
+                if attempt < 2 and unsent.allow(exc):
+                    self.info_set("输入恢复", "镜中之战：离场点击未发送，重新识别")
+                    continue
+                self.log_warning(f"镜中之战：返回主页异常：{exc}")
+            except Exception as exc:
+                self.log_warning(f"镜中之战：返回主页异常：{exc}")
             recovered = False
+            break
         if not recovered:
             self.info_set("状态", f"{reason}，且未能确认返回主页。")
             self._save_flow_diagnostic("pvp_skip_return_home_failed")
@@ -885,7 +1182,7 @@ class PVPTask(BaseBD2Task):
             if "自动战斗" not in menu or "鲜血鸡尾酒" not in menu:
                 break
             if not self._click_ocr_pattern_center(
-                [r"^取消$"], "PVP 取消自动战斗", cancel_roi, after_sleep=.8,
+                [r"^取消$"], "PVP 取消自动战斗", cancel_roi, after_sleep=.8, frame=frame,
             ):
                 self.sleep(.4)
             frame = self.capture_frame()
@@ -928,51 +1225,25 @@ class PVPTask(BaseBD2Task):
                 return arrow.center
         return None
 
-    def _ensure_free_ap_enabled(self) -> bool:
-        self.info_set("当前阶段", "确认仅用免费鸡尾酒")
-        # BUG-20260906-01：开关点击被网络吞掉时状态不会翻转，确认失败重试点击。
-        for attempt in range(1, PVP_CLICK_VERIFY_ATTEMPTS + 1):
-            if self._free_ap_switch_on():
-                self.info_set("PVP 免费AP", "已开启")
-                return True
-
-            self._click_screen_reference(
-                *PVP_FREE_AP_SWITCH_SCREEN_POINT,
-                after_sleep=1.0,
-            )
-            if attempt < PVP_CLICK_VERIFY_ATTEMPTS:
-                self.log_info(
-                    f"镜中之战：免费AP开关第{attempt}/"
-                    f"{PVP_CLICK_VERIFY_ATTEMPTS}次点击后未确认开启，重试。"
-                )
-
-        # 末次点击的效果只能在循环外回读，否则"前几次被吞、末次生效"
-        # 会被误报为失败（BUG-20260912-02）。
-        if self._free_ap_switch_on():
-            self.info_set("PVP 免费AP", "已开启")
-            return True
-
-        self.info_set("PVP 免费AP", "未确认")
-        self.log_info("镜中之战：未能确认仅用免费鸡尾酒开关。")
-        return False
-
-    def _free_ap_switch_on(self) -> bool:
+    def _read_battle_menu(self):
         frame = self.capture_frame()
-        crop = self._crop_screen_reference(frame, FREE_AP_SWITCH_SCREEN_ROI)
-        if crop.size == 0:
-            return False
-        # Capture backends produce 3-channel (BGR) or 4-channel (BGRA) frames;
-        # only the first three channels carry the switch colour, and any other
-        # shape must fail closed instead of raising.
-        if crop.ndim != 3 or crop.shape[2] < 3:
-            self.log_info(f"镜中之战：免费AP开关区域帧形状异常 {crop.shape}。")
-            return False
-        b, g, r = crop[..., 0], crop[..., 1], crop[..., 2]
-        yellow = (r > 150) & (g > 110) & (b < 90)
-        yellow_ratio = float(np.mean(yellow))
-        self.info_set("PVP 免费AP", f"开关黄色占比 {yellow_ratio:.3f}")
-        return yellow_ratio > 0.05
+        boxes = self.ocr(frame=frame, threshold=.2, target_height=1080,
+                         log=False, name="PVP 自动战斗设置")
+        return BattleMenu(frame, boxes)
 
+    def _ensure_menu_switch(self, label, enabled):
+        for attempt in range(PVP_CLICK_VERIFY_ATTEMPTS + 1):
+            menu = self._read_battle_menu()
+            control = menu.background() if label == BACKGROUND else menu.switch(label)
+            if control and control[0] == enabled:
+                return True
+            if attempt == PVP_CLICK_VERIFY_ATTEMPTS:
+                break
+            if control and control[1]:
+                self.operate_click(*control[1], after_sleep=.8, require_fresh_target=True)
+            else:
+                self.sleep(.4)
+        return False
     def _ensure_multiplier(self, multiplier: int) -> bool:
         self.info_set("当前阶段", "确认战斗倍率")
         if self._multiplier_matches(multiplier):
@@ -1085,9 +1356,13 @@ class PVPTask(BaseBD2Task):
         self.info_set("PVP 倍率 OCR", "未确认")
         return False
 
-    def _select_max_battle_count(self) -> None:
+    def _select_max_battle_count(self) -> bool:
         self.info_set("当前阶段", "选择最大战斗次数")
-        self._click_screen_reference(*PVP_MAX_BATTLE_COUNT_SCREEN_POINT, after_sleep=0.8)
+        menu = self._read_battle_menu()
+        _, point = menu.find("max", (.59, .55, .69, .63))
+        if not point:
+            return False
+        return self.operate_click(*point, after_sleep=.8, require_fresh_target=True) is not False
 
     def _multiplier_matches(self, multiplier: int, timeout: float = 2.0) -> bool:
         found, text = self._wait_for_ocr_patterns(
@@ -1135,6 +1410,9 @@ class PVPTask(BaseBD2Task):
         self._close_result_page()
         if not self._click_leave_button():
             return False
+        if getattr(self, "_direct_formation", False):
+            return self.prepare_home("镜中之战直达返回", exit_scene=self._exit_direct_scene,
+                                     max_clicks=3, retry_interval=1)
         if not self._ensure_pvp_hub_after_leave():
             return False
         return self._return_home_from_pvp_hub()

@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from logging import getLogger
+from math import isfinite
 from time import monotonic
 
 import cv2
@@ -26,6 +28,7 @@ from src.icons import TaskIcon
 from src.tasks.BaseBD2Task import BaseBD2Task
 from src.tasks.glutalk_vision import (
     AVAILABLE_TASK_DEFAULT_KEYWORDS,
+    AVAILABLE_TASK_RELATIVE_ROI,
     TalkAction,
     available_task_point,
     classify_talk_page,
@@ -34,9 +37,11 @@ from src.tasks.glutalk_vision import (
     dialogue_decision,
     dialogue_ended,
     encounter_button_point,
+    encounter_popup,
     episode_number,
     home_talk_entry,
     new_fate_character_point,
+    popup_cancel_point,
     remaining_encounters,
     reply_button_point,
     reply_message_state,
@@ -69,16 +74,14 @@ TALK_TEMPLATE = TemplateSpec(
     "格鲁TALK快进", "image/UI_talk.png", 0.72,
     relative_roi=(0.45, 0.68, 1.0, 1.0),
 )
-UNLOCK_BACK_TEMPLATE = TemplateSpec(
-    "格鲁TALK特效解锁返回", "back_return_bar_arrow.png", .78,
-    relative_roi=(0.0, 0.0, .15, .12),
-)
 
 # 2026-11-17 实机测得的另一种插图页：右侧中部的关闭「×」（OCR 读作 C，
 # 中心约 (0.924, 0.564)），只在没有左上返回条时使用。
 UNLOCK_CLOSE_POINT = (0.924, 0.564)
 
 UNLOCK_ATTEMPTS = 3
+LIST_SCROLL_POINT = (0.38, 0.56)
+LIST_SCROLL_MAX = 8
 
 
 class GlutalkTask(TaskVisionMixin, BaseBD2Task):
@@ -109,6 +112,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             "页面等待秒数": 12.0,
             "每段对话最长秒数": 90.0,
             "整轮最长秒数": 300.0,
+            "整轮硬性上限秒数": 1800.0,
             "回复点击间隔秒数": 0.8,
             "每段结束后回主页重进": True,
             "重进后等待秒数": 2.0,
@@ -138,7 +142,9 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 "留空则安全停止、不点击任何条目。"
             ),
             "使用跳过按钮": "识别到 UI_Skip / UI_talk 或「跳过」文字时点击以快进剧情。",
-            "整轮最长秒数": "整轮对话推进的时间上限，到期后返回主页。",
+            "每段对话最长秒数": "当前段连续未观察到新消息或页面推进的最长时间。",
+            "整轮最长秒数": "整轮连续无进展的最长时间，包含关窗、重进和等待下一段。",
+            "整轮硬性上限秒数": "整轮对话的总时间上限。默认 1800 秒，非正数使用默认值。",
             "自动发送回复": (
                 "格鲁TALK 聊天页右下角出现回复按钮时自动点击以推进剧情。"
                 "关闭后只会点开未读会话，不会替你发送回复。"
@@ -177,6 +183,18 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             self.info_set("页面判定诊断", reason)
             self._last_diagnostic = reason
 
+    @staticmethod
+    def _list_sample(frame):
+        if frame is None or getattr(frame, "ndim", 0) < 2:
+            return None
+        height, width = frame.shape[:2]
+        x1, y1, x2, y2 = AVAILABLE_TASK_RELATIVE_ROI
+        crop = frame[int(height * y1) : int(height * y2), int(width * x1) : int(width * x2)]
+        if not crop.size:
+            return None
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        return cv2.resize(gray, (32, 48), interpolation=cv2.INTER_AREA)
+
     def _keywords(self) -> tuple[str, ...]:
         raw = str(self.config.get("可对话关键词", ""))
         return tuple(
@@ -192,7 +210,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             return None
         crop = frame[
             int(height * 0.22) : int(height * 0.29),
-            int(width * 0.62) : int(width * 0.77),
+            int(width * 0.62) : int(width * 0.785),
         ]
         if not crop.size:
             return None
@@ -214,10 +232,10 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
         parsed = remaining_encounters(text)
         if parsed is not None:
             return parsed
-        # Fallback: direct single-digit recognition (det=False) between '|' and '+'.
+        # Read the free and extra counts together, stopping at the title-bar X.
         digit_crop = frame[
-            int(height * 0.236) : int(height * 0.272),
-            int(width * 0.733) : int(width * 0.747),
+            int(height * 0.228) : int(height * 0.276),
+            int(width * 0.728) : int(width * 0.782),
         ]
         if not digit_crop.size:
             return None
@@ -231,13 +249,24 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             return None
         if reads:
             raw, confidence = reads[0]
-            cleaned = str(raw).strip().strip("|｜丨+＋").strip()
-            if confidence >= 0.80 and cleaned in ("0", "1", "2", "3"):
-                return int(cleaned)
+            cleaned = str(raw).strip().rstrip(" xX×").lstrip("|｜丨 ").strip()
+            if confidence >= 0.80 and re.fullmatch(r"[0-3０-３](?:\s*[+＋]\s*\d{1,2})?", cleaned):
+                return remaining_encounters(f"剩余相遇{cleaned}")
         return None
 
-    def _report_counters(self, text: str, frame=None) -> tuple[int | None, int | None]:
-        remaining = remaining_encounters(text)
+    def _report_counters(self, text: str, frame=None, boxes=None) -> tuple[int | None, int | None]:
+        header = text
+        if frame is not None and boxes is not None:
+            height, width = frame.shape[:2]
+            title_boxes = sorted(
+                (b for b in boxes if .61 <= (b.x + b.width / 2) / width <= .79
+                 and .22 <= (b.y + b.height / 2) / height <= .29), key=lambda b: b.x,
+            )
+            header = " ".join(b.name for b in title_boxes)
+        remaining = remaining_encounters(header)
+        full_count = remaining_encounters(text)
+        if full_count is not None and remaining != full_count:
+            remaining = None
         if remaining is None and frame is not None and "剩余相遇" in str(text):
             remaining = self._read_remaining_encounters_crop(frame)
         unread = unread_count(text)
@@ -253,31 +282,57 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
     def return_home_after_run(self):
         return self.waits_for_login
 
+    def _exit_unlock(self, frame, attempt):
+        if not self._click_top_left_back(frame, attempt):
+            self.operate_click(*UNLOCK_CLOSE_POINT, name="格鲁TALK特效页关闭", after_sleep=0.3)
+
     def _close_talk_window(self, deadline: float = float("inf"), max_attempts: int = 3) -> bool:
         """Close the GLU TALK overlay with bounded retries before home recovery."""
-        for _ in range(max_attempts):
+        attempts = {"unlock": 0, "popup": 0, "list": 0}
+        for _ in range(max_attempts * 3 + 1):
             if monotonic() >= deadline:
                 return False
             frame, boxes, text = self._read()
             if frame is None:
                 self.sleep(min(0.4, max(0.0, deadline - monotonic())))
                 continue
-            if classify_talk_page(text).page != "list":
+            page = classify_talk_page(text).page
+            if page not in attempts:
                 return True
             height, width = frame.shape[:2]
-            close = close_button_point(boxes, width, height, frame=frame)
-            if close is None:
-                self.sleep(min(0.4, max(0.0, deadline - monotonic())))
-                continue
-            if monotonic() >= deadline:
+            if attempts[page] >= max_attempts:
                 return False
-            self.operate_click(*close, name="格鲁TALK关闭")
+            if page == "unlock":
+                self._exit_unlock(frame, attempts[page] + 1)
+            else:
+                if page == "list":
+                    close = close_button_point(boxes, width, height, frame=frame)
+                    name = "格鲁TALK关闭"
+                elif encounter_popup(text):
+                    close = popup_cancel_point(boxes, width, height)
+                    name = "格鲁TALK弹窗取消"
+                else:
+                    reward = dialogue_decision(text, boxes, width, height, allow_choice=False)
+                    if reward is None or reward.kind != "dismiss_reward":
+                        return False
+                    close, name = reward.point, "格鲁TALK奖励关闭"
+                if close is None:
+                    self.sleep(min(0.4, max(0.0, deadline - monotonic())))
+                    continue
+                if monotonic() >= deadline:
+                    return False
+                self.operate_click(*close, name=name)
+            attempts[page] += 1
             self.sleep(min(0.6, max(0.0, deadline - monotonic())))
             end_at = min(deadline, monotonic() + 3.0)
             while monotonic() < end_at:
                 current_frame, _, current_text = self._read()
-                if current_frame is not None and classify_talk_page(current_text).page != "list":
-                    return True
+                if current_frame is not None:
+                    next_page = classify_talk_page(current_text).page
+                    if next_page not in attempts:
+                        return True
+                    if next_page != page:
+                        break
                 self.sleep(min(0.4, max(0.0, end_at - monotonic())))
         return False
 
@@ -287,7 +342,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             return False
         if not self._close_talk_window(max_attempts=2):
             return False
-        return self.auto_return_main_home()
+        return self.recover_daily_home()
 
     def _fail(self, stage: str) -> bool:
         self.info_set("状态", f"格鲁TALK 失败：{stage}。")
@@ -306,7 +361,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
         view = classify_talk_page(text)
         self.info_set("页面判断", view.page)
         self._diagnose(view.diagnostics)
-        remaining, unread = self._report_counters(text, frame=frame)
+        remaining, unread = self._report_counters(text, frame=frame, boxes=boxes)
         reply, reply_evidence = reply_button_point(boxes, width, height, frame=frame)
         badge, badge_evidence = unread_badge_point(
             boxes, width, height, unread=unread, frame=frame,
@@ -366,27 +421,36 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             return False
         height, width = frame.shape[:2]
         x, y = result.center
-        self.operate_click(
+        sent = self.operate_click(
             max(0.0, min(1.0, x / width)),
             max(0.0, min(1.0, y / height)),
             name=spec.name,
             after_sleep=0.2,
         )
-        return True
+        return sent is not False
 
     def _click_skip_template(self, frame) -> bool:
         return self._click_template(frame, SKIP_TEMPLATE) or self._click_template(
             frame, STORY_SKIP_TEMPLATE,
         )
 
+    def _current_reply(self, boxes, width, height, frame, ended):
+        point, evidence = reply_button_point(
+            boxes, width, height, require_send_control=True, frame=frame, ended=ended,
+        )
+        state = (evidence, reply_message_state(boxes, width, height)) if point else None
+        if state and state == getattr(self, "_stalled_reply", None):
+            point = None
+        elif state and state[1]:
+            self._stalled_reply = None
+        return point, evidence, state
+
     def _advance_stage(self, stage: int, deadline: float = float("inf")) -> str:
         """Advance one EP.
 
         Returns ``ended`` / ``home`` / ``idle`` / ``limit`` / ``failed``.
 
-        The chapter separator "EPn. 对话结束" has the highest priority: once it
-        appears we stop clicking immediately, because the game only unlocks the
-        next episode after leaving GLU TALK and re-opening it from the home screen.
+        A chapter separator can remain visible above an active reply control.
 
         2026-11-17 实机：点完最后一条回复后，游戏有时不显示任何结束提示，
         直接把格鲁TALK 窗口关掉退回主页；这种帧返回 ``home``，由上层重开窗口，
@@ -399,7 +463,14 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
         timeout = max(10.0, float(self.config.get("每段对话最长秒数", 90.0)))
         idle_limit = max(1, int(self.config.get("无动作判定轮数", 6)))
         interval = max(0.2, float(self.config.get("回复点击间隔秒数", 0.8)))
-        end_at = min(deadline, monotonic() + timeout)
+        round_idle = max(10.0, float(self.config.get("整轮最长秒数", 300.0)))
+        started = monotonic()
+        end_at = min(deadline, started + timeout,
+                     getattr(self, "_last_progress_at", started) + round_idle)
+        seen_states = set()
+        last_page = None
+        last_progress_click = 0
+        repeatable_action = False
         clicks = 0
         replies = RepeatedAction()
         idle = 0
@@ -411,19 +482,47 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
         unreadable_quota = 0
         unlock_attempts = 0
         conversation_attempts: dict[tuple[float, float], int] = {}
+        list_scrolls = 0
+        last_list_sample = None
+        stable_list_scrolls = 0
+
+        def wait(seconds):
+            self.sleep(min(seconds, max(0.0, end_at - monotonic())))
 
         while monotonic() < end_at:
             frame, boxes, text = self._read()
             if frame is None:
-                self.sleep(interval)
+                wait(interval)
                 continue
             height, width = frame.shape[:2]
             ended = dialogue_ended(text)
-            current_reply, reply_evidence = reply_button_point(
-                boxes, width, height, require_send_control=True, frame=None if ended else frame,
+            current_reply, reply_evidence, current_state = self._current_reply(
+                boxes, width, height, frame, ended,
             )
             encounter, encounter_evidence = encounter_button_point(boxes, width, height)
             view = classify_talk_page(text)
+            now = monotonic()
+            if now >= end_at:
+                break
+            if view.page != "unknown":
+                # Only observed changes in the active pane/page count. Exclude global
+                # text (timers) and keep seen states so OCR dropouts cannot renew a loop.
+                if view.page == "list":
+                    messages = current_state[1] if current_state else reply_message_state(
+                        boxes, width, height,
+                    )
+                    state = (view.page, messages, episode_number(text))
+                    meaningful = bool(messages or ended or last_page != "list")
+                else:
+                    state = (view.page, view.evidence)
+                    meaningful = True
+                if meaningful and state not in seen_states:
+                    if clicks:
+                        self._last_progress_at = now
+                        end_at = min(deadline, now + timeout, now + round_idle)
+                        last_progress_click = clicks
+                    seen_states.add(state)
+                last_page = view.page
             if (
                 ended
                 and view.page != "popup"
@@ -433,8 +532,10 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             ):
                 episode = episode_number(text)
                 previous = getattr(self, "_last_episode", None)
+                if current_state and current_state == getattr(self, "_stalled_reply", None):
+                    return "idle"
                 if (
-                    stage > 1 and clicks == 0 and episode is not None
+                    stage > 1 and not last_progress_click and episode is not None
                     and previous is not None and episode <= previous
                 ):
                     self.info_set("状态", "重进后仍是上一段对话记录，没有新阶段。")
@@ -442,11 +543,14 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 self._last_episode = episode
                 self.info_set("状态", f"第 {stage} 段对话结束，停止点击。")
                 return "ended"
-            if monotonic() >= end_at:
-                break
+            if repeatable_action and clicks - last_progress_click >= 5:
+                self.info_set("状态", "格鲁TALK 连续操作后仍停在同一页面，停止重复点击。")
+                return "failed"
             self.info_set("页面判断", view.page)
             self._diagnose(view.diagnostics)
-            remaining, unread = self._report_counters(text, frame=frame)
+            remaining, unread = self._report_counters(text, frame=frame, boxes=boxes)
+            if monotonic() >= end_at:
+                break
             action: TalkAction | None = None
 
             if view.page == "unlock":
@@ -460,19 +564,9 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 self._click_total += 1
                 idle = 0
                 self.info_set("推进点击数", self._click_total)
-                if self._click_template(frame, UNLOCK_BACK_TEMPLATE):
-                    self.info_set("解锁页处理", f"第 {unlock_attempts} 次：点左上返回条")
-                elif unlock_attempts == 1:
-                    self.info_set("解锁页处理", "第 1 次：点击右侧关闭位")
-                    self.operate_click(
-                        *UNLOCK_CLOSE_POINT, name="格鲁TALK特效页关闭", after_sleep=0.3,
-                    )
-                else:
-                    self.info_set("解锁页处理", f"第 {unlock_attempts} 次：点击画面中央")
-                    self.operate_click(
-                        0.5, 0.5, name="格鲁TALK特效页中央", after_sleep=0.3,
-                    )
-                self.sleep(interval)
+                self._exit_unlock(frame, unlock_attempts)
+                repeatable_action = False
+                wait(interval)
                 continue
 
             # Full-screen encounters use an icon-only skip control. OCR can
@@ -482,12 +576,13 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 and bool(self.config.get("使用跳过按钮", True))
                 and self._click_skip_template(frame)
             ):
+                repeatable_action = True
                 replies.reset()
                 clicks += 1
                 self._click_total += 1
                 idle = 0
                 self.info_set("推进点击数", self._click_total)
-                self.sleep(interval)
+                wait(interval)
                 continue
 
             if view.page == "popup":
@@ -505,12 +600,13 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                     if self._click_skip_template(frame) or self._click_template(
                         frame, TALK_TEMPLATE,
                     ):
+                        repeatable_action = True
                         replies.reset()
                         clicks += 1
                         self._click_total += 1
                         idle = 0
                         self.info_set("推进点击数", self._click_total)
-                        self.sleep(interval)
+                        wait(interval)
                         continue
                 action = dialogue_decision(
                     text, boxes, width, height,
@@ -523,7 +619,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                     if remaining is None:
                         unreadable_quota += 1
                         if unreadable_quota < 3:
-                            self.sleep(interval)
+                            wait(interval)
                             continue
                         self.info_set("状态", "相遇入口已出现，但未确认有剩余相遇次数，停止点击。")
                         return "failed"
@@ -572,8 +668,10 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                             boxes, width, height, self._keywords(),
                         )
                         if target is not None and unread != 0:
-                            self.info_set("可对话证据", evidence)
-                            action = TalkAction("conversation", target, evidence)
+                            key = tuple(round(v, 2) for v in target)
+                            if conversation_attempts.get(key, 0) < 2:
+                                self.info_set("可对话证据", evidence)
+                                action = TalkAction("conversation", target, evidence)
             else:
                 # 既不是列表页也不是对话页：可能游戏已把窗口关掉退回主页。
                 # 主页三信号（左列关键词 / 亮度 / 抽抽乐文字）连续两帧确认后
@@ -585,17 +683,43 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                             "状态", f"第 {stage} 段对话结束：界面已退回主页。",
                         )
                         return "home"
-                    self.sleep(0.5)
+                    wait(0.5)
                     continue
                 home_frames = 0
                 idle += 1
                 if idle >= idle_limit:
-                    self._fail("页面判定持续未知")
+                    self.info_set("状态", "格鲁TALK 失败：页面判定持续未知。")
                     return "failed"
-                self.sleep(0.5)
+                wait(0.5)
                 continue
 
             if action is None:
+                if (
+                    view.page == "list"
+                    and unread is not None and unread > 0
+                    and not conversation_attempts
+                    and list_scrolls < LIST_SCROLL_MAX
+                    and stable_list_scrolls < 2
+                ):
+                    sample = self._list_sample(frame)
+                    if (
+                        sample is not None and last_list_sample is not None
+                        and float(cv2.absdiff(sample, last_list_sample).mean()) < 1.0
+                    ):
+                        stable_list_scrolls += 1
+                    else:
+                        stable_list_scrolls = 0
+                    if stable_list_scrolls < 2:
+                        list_scrolls += 1
+                        last_list_sample = sample
+                        idle = 0
+                        self.info_set(
+                            "可对话证据",
+                            f"未读消息 {unread}，向下滚动左侧列表查找"
+                            f"（第 {list_scrolls}/{LIST_SCROLL_MAX} 次）",
+                        )
+                        self.scroll_client(LIST_SCROLL_POINT, -3, count=2, after_sleep=0.55)
+                        continue
                 if (
                     remaining == 0 and (unread == 0 or unread is None)
                     and not character_attempts and not conversation_attempts
@@ -603,6 +727,13 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 ):
                     self.info_set("状态", "今日剩余相遇 0，且没有未读对话。")
                     return "idle"
+                if view.page == "list" and remaining is None and "剩余相遇" in text:
+                    unreadable_quota += 1
+                    if unreadable_quota >= 3:
+                        self.info_set("状态", "相遇次数未读清，无法确认本轮完成。")
+                        return "failed"
+                    wait(interval)
+                    continue
                 idle += 1
                 if idle >= idle_limit:
                     if (
@@ -625,17 +756,24 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                         return "failed"
                     self.info_set("状态", "没有可对话的任务。")
                     return "idle"
-                self.sleep(0.6)
+                wait(0.6)
                 continue
 
             reply_state = None
+            list_scrolls = 0
+            last_list_sample = None
+            stable_list_scrolls = 0
             if action.kind == "reply":
-                reply_state = (action.evidence, reply_message_state(boxes, width, height))
+                reply_state = current_state
                 if (replies.pending is not None and replies.pending[0] == reply_state[0]
                         and replies.pending[1] and not reply_state[1]):
-                    self.sleep(interval)
+                    wait(interval)
                     continue
                 if replies.observe(reply_state):
+                    if ended:
+                        self._stalled_reply = reply_state
+                        replies.reset()
+                        continue
                     self.info_set("状态", f"第 {stage} 段对话卡住：同一回复连续 5 次无进展。")
                     self.log_warning(
                         f"格鲁TALK 第 {stage} 段：{action.evidence}，连续 5 次无进展。"
@@ -647,8 +785,11 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 *action.point, name=f"格鲁TALK{action.kind}", after_sleep=0.3,
             )
             if dispatched is False:
-                self.sleep(interval)
+                wait(interval)
                 continue
+            repeatable_action = action.kind in (
+                "skip", "choice", "dismiss", "dismiss_reward", "skip_confirm",
+            )
             if reply_state is None:
                 replies.reset()
             else:
@@ -668,12 +809,12 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             self._click_total += 1
             idle = 0
             self.info_set("推进点击数", self._click_total)
-            self.sleep(interval)
+            wait(interval)
 
         if monotonic() >= deadline:
-            reason = "整轮对话等待超时，尚未完成全部对话"
+            reason = "达到整轮硬性时间上限，尚未完成全部对话"
         else:
-            reason = "本段对话等待超时，尚未确认结束"
+            reason = "对话长时间没有推进，尚未确认结束"
         self.info_set("状态", f"格鲁TALK 未完成：{reason}。")
         self.log_warning(f"格鲁TALK：{reason}，停止本次运行。")
         return "limit"
@@ -719,15 +860,15 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 return True
         return False
 
-    def _has_new_stage(self, text, boxes, width: int, height: int, remaining: int | None) -> bool:
+    def _has_new_stage(self, text, boxes, width: int, height: int, remaining: int | None,
+                       *, frame=None) -> bool:
         """Look for an actionable chat or encounter, not just unused quota."""
         encounter, _ = encounter_button_point(boxes, width, height)
         if encounter is not None and (remaining or 0) > 0:
             return True
-        reply, _ = reply_button_point(
-            boxes, width, height, require_send_control=True,
-        )
-        if reply is not None or (unread_count(text) or 0) > 0:
+        reply, _, _ = self._current_reply(boxes, width, height, frame, dialogue_ended(text))
+        if (reply is not None and self.config.get("自动发送回复", True)
+                or (unread_count(text) or 0) > 0):
             return True
         if (remaining or 0) > 0:
             character, _ = new_fate_character_point(boxes, width, height)
@@ -746,9 +887,9 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             if frame is None:
                 self.sleep(min(0.5, max(0.0, end_at - monotonic())))
                 continue
-            remaining, _ = self._report_counters(text, frame=frame)
+            remaining, _ = self._report_counters(text, frame=frame, boxes=boxes)
             if self._has_new_stage(
-                text, boxes, frame.shape[1], frame.shape[0], remaining,
+                text, boxes, frame.shape[1], frame.shape[0], remaining, frame=frame,
             ):
                 return True
             tab, _ = conversation_tab_point(frame, boxes)
@@ -759,9 +900,15 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
 
     def _scan(self) -> bool:
         """Episode loop: one EP ends -> back to home -> reopen GLU TALK."""
-        deadline = monotonic() + max(10.0, float(self.config.get("整轮最长秒数", 300.0)))
+        idle_window = max(10.0, float(self.config.get("整轮最长秒数", 300.0)))
+        hard_limit = float(self.config.get("整轮硬性上限秒数", 1800.0))
+        self._last_progress_at = monotonic()
+        hard_deadline = self._last_progress_at + (
+            hard_limit if isfinite(hard_limit) and hard_limit > 0 else 1800.0
+        )
         self._click_total = 0
         self._last_episode = None
+        self._stalled_reply = None
         self.info_set("完成对话数", 0)
         self.info_set("推进点击数", 0)
         completed = 0
@@ -771,15 +918,15 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
         while True:
             stage += 1
             before_clicks = self._click_total
-            result = self._advance_stage(stage, deadline)
+            result = self._advance_stage(stage, hard_deadline)
             if result in ("failed", "limit"):
                 return False
             already_home = result == "home"
-            if self._click_total > before_clicks:
+            if self._click_total > before_clicks and result in ("ended", "home"):
                 rechecked_without_progress = False
-                if result in ("ended", "home"):
-                    completed += 1
-                    self.info_set("完成对话数", completed)
+                completed += 1
+                self._last_progress_at = monotonic()
+                self.info_set("完成对话数", completed)
             elif rechecked_without_progress:
                 if result == "idle":
                     break
@@ -789,6 +936,10 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 return False
             else:
                 rechecked_without_progress = True
+            deadline = min(hard_deadline, self._last_progress_at + idle_window)
+            if monotonic() >= hard_deadline:
+                self.info_set("状态", "格鲁TALK 未完成：达到整轮硬性时间上限。")
+                return False
             if not bool(self.config.get("每段结束后回主页重进", True)):
                 break
             if monotonic() >= deadline:
@@ -797,7 +948,8 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             reopened = self._restart_from_home(already_home=already_home, deadline=deadline)
             next_stage = reopened and self._wait_for_next_stage(deadline)
             if monotonic() >= deadline:
-                self.info_set("状态", "格鲁TALK 未完成：整轮对话等待超时。")
+                reason = "达到整轮硬性时间上限" if deadline == hard_deadline else "整轮对话等待超时"
+                self.info_set("状态", f"格鲁TALK 未完成：{reason}。")
                 return False
             if not reopened:
                 message = "格鲁TALK 未完成：对话结束后未能回到主界面并重进。"
@@ -818,12 +970,12 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
 
         self._close_retries_exhausted = False
         self.info_set("状态", "开始检查格鲁TALK 可对话会话。")
-        frame, _, text = self._read()
+        frame, boxes, text = self._read()
         view = classify_talk_page(text)
         self.info_set("页面判断", view.page)
         self._diagnose(view.diagnostics)
-        self._report_counters(text, frame=frame)
-        if view.page in ("list", "unlock"):
+        self._report_counters(text, frame=frame, boxes=boxes)
+        if view.page in ("list", "unlock") or (view.page == "popup" and encounter_popup(text)):
             self.info_set(
                 "当前阶段", "退出好感度特效解锁页" if view.page == "unlock"
                 else "已在格鲁TALK页面，直接检查",

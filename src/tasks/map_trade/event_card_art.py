@@ -9,16 +9,15 @@ import numpy as np
 
 from src.tasks.map_trade.models import EVENT_CARD_NAMES, MatchResult
 from src.utils.calibration import FHD_1080
+from src.utils.cartridge_quick_switch import DEFAULT_ROW
 from src.utils.image_utils import read_template_image, template_match_response
 
 MIN_SCORE = 0.70
 MIN_MARGIN = 0.15
 SCALES = (0.97, 1.0, 1.03)
-BAND_TOP = 895
-BAND_BOTTOM = 1050
+CHARACTER_BADGE_OFFSET_X = -44
 COMPETITOR_MARGIN_PIXELS = 54
 BADGE_CENTER_OFFSET_X = 10
-BADGE_CENTER_Y = 936
 BADGE_SIDE = 29
 # 截图失效常表现为纯色帧；封面带几乎没有纹理时不是有效画面。
 MIN_BAND_STDDEV = 1.0
@@ -30,6 +29,12 @@ def is_absent_reason(reason: str) -> bool:
     return reason.startswith(ABSENT_REASON_PREFIX)
 
 
+def visible_cards(frame, row=DEFAULT_ROW):
+    """Read all event identities in one view for account-specific badge calibration."""
+    return {number: check for number in EVENT_CARD_NAMES
+            if (check := find_card(frame, number, row, compact=True)).result is not None}
+
+
 @dataclass(frozen=True)
 class EventCardDetection:
     result: MatchResult | None
@@ -39,10 +44,11 @@ class EventCardDetection:
 
 
 @lru_cache(maxsize=32)
-def _template(number: int, scale: float) -> np.ndarray | None:
+def _template(number: int, scale: float, compact: bool = False) -> np.ndarray | None:
+    suffix = "_character" if compact else ""
     path = (
         Path(__file__).resolve().parents[3] / "recognition-assets" / "template-assets"
-        / "quick_switch_cartridges" / f"event_cartridge_art_{number:02d}.png"
+        / "quick_switch_cartridges" / f"event_cartridge_art_{number:02d}{suffix}.png"
     )
     image = read_template_image(path)
     if image is None:
@@ -54,38 +60,43 @@ def _template(number: int, scale: float) -> np.ndarray | None:
     )
 
 
-def find_card(frame: np.ndarray, number: int) -> EventCardDetection:
+def find_card(
+    frame: np.ndarray, number: int, row=DEFAULT_ROW, *, compact=False,
+) -> EventCardDetection:
     if frame is None or frame.ndim != 3 or frame.shape[2] < 3 or frame.shape[0] < 100:
         return EventCardDetection(None, reason="活动卡带画面无效")
     factor = frame.shape[0] / FHD_1080.height
-    crop = frame[round(BAND_TOP * factor):round(BAND_BOTTOM * factor), :, :3]
+    height = frame.shape[0]
+    crop = frame[round(row.offset(22) * height):round(row.offset(177) * height), :, :3]
     if float(crop.std()) < MIN_BAND_STDDEV:
         return EventCardDetection(None, reason="活动卡带画面无效")
     band = cv2.resize(
-        crop, (round(frame.shape[1] / factor), BAND_BOTTOM - BAND_TOP),
+        crop, (round(frame.shape[1] / factor), 155),
         interpolation=cv2.INTER_AREA if factor > 1 else cv2.INTER_CUBIC,
     )
 
     def best(candidate, left=0, right=None):
         region = band[:, left:right]
         found = None
-        for scale in SCALES:
-            template = _template(candidate, scale)
-            if template is None:
-                return None
-            height, width = template.shape[:2]
-            if region.shape[0] < height or region.shape[1] < width:
-                continue
-            response = template_match_response(region, template)
-            _, score, _, location = cv2.minMaxLoc(response)
-            if found is None or score > found[0]:
-                found = (float(score), left + location[0], location[1], width)
+        for small_art in ((False, True) if compact else (False,)):
+            for scale in SCALES:
+                template = _template(candidate, scale, small_art)
+                if template is None:
+                    return None
+                height, width = template.shape[:2]
+                if region.shape[0] < height or region.shape[1] < width:
+                    continue
+                response = template_match_response(region, template)
+                _, score, _, location = cv2.minMaxLoc(response)
+                if found is None or score > found[0]:
+                    offset = CHARACTER_BADGE_OFFSET_X if small_art else BADGE_CENTER_OFFSET_X
+                    found = (float(score), left + location[0], location[1], width, offset)
         return found
 
     target = best(number)
     if target is None:
         return EventCardDetection(None, reason=f"活动卡{number}封面素材不可用")
-    score, x, _y, width = target
+    score, x, _y, width, offset = target
     if score < MIN_SCORE:
         return EventCardDetection(None, reason=f"{ABSENT_REASON_PREFIX}{number}：{score:.3f}")
     left = max(0, x - COMPETITOR_MARGIN_PIXELS)
@@ -104,8 +115,8 @@ def find_card(frame: np.ndarray, number: int) -> EventCardDetection:
         return EventCardDetection(
             None, runner, margin, f"活动卡{number}封面有歧义：{score:.3f}/{runner_score:.3f}",
         )
-    # 完成图标位于卡片左上定位点下方；封面裁切从卡片左侧30像素开始。
-    center = (round((x + BADGE_CENTER_OFFSET_X) * factor), round(BADGE_CENTER_Y * factor))
+    # 角色页把插画缩到卡片右侧，完成图标仍以左上数字徽章为锚点。
+    center = (round((x + offset) * factor), round(row.offset(63) * height))
     side = max(1, round(BADGE_SIDE * factor))
     result = MatchResult(
         score, (center[0] - side // 2, center[1] - side // 2),

@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Callable
 
@@ -31,10 +32,8 @@ RETURN_HOME_ANNOUNCEMENT_OCR_REGION = (
     1560 / FHD_1080.width,
     900 / FHD_1080.height,
 )
-RETURN_HOME_ANNOUNCEMENT_KEYWORD_GROUPS = (
-    ("更新", "抢先看"),
-    ("7天内不再显示", "前往查看"),
-)
+RETURN_HOME_AD_RIGHT_OCR_REGION = (0.58, 0.18, 0.81, 0.80)
+HOME_MODAL_BACKDROP_POINT = (.01, .50)
 
 # 左上图标列整列大 ROI（我的小屋/格鲁TALK/街机游戏）。检测模型需要上下文，
 # 禁止单独拆出单标签小 ROI（实测丢字/返回空）。来源：BUG-20260829-01 实测标定。
@@ -123,7 +122,10 @@ SCENE_HOME_BUTTON_RELATIVE_ROI = (0.895, 0.010, 0.995, 0.140)
 # 格鲁菲餐厅右上角是「空心房子 + 白底黑 H」，亮桌布会把按钮和背景糊在一起，
 # 2026-11-30 实机 2560x1440 的实际捕捉帧上几何判据认不出（失败截图可见按钮
 # 就在原位），但按钮本身位置固定，所以这里用「标题 + 固定点」兜底。
-SCENE_FIXED_HOME_POINTS = {"格鲁菲餐厅": (0.9365, 0.0555)}
+SCENE_FIXED_HOME_POINTS = {
+    "格鲁菲餐厅": (0.9365, 0.0555),
+    "游戏卡珍藏集": (0.0895, 0.0463),  # 返回上一层。
+}
 SCENE_HOME_BUTTON_WHITE_MIN = 200
 SCENE_HOME_BUTTON_WHITE_MAX_SPREAD = 30
 # H 方块的宽/高（占帧高的比例）：4K 实测 36x38 -> 0.0167 / 0.0176；
@@ -611,10 +613,168 @@ def home_left_column_p95_brightness(frame, panel=None) -> float:
         visible[max(0, y - top):max(0, y + h - top),
                 max(0, x - left):max(0, x + w - left)] = False
         gray = gray[visible]
-    return float(np.percentile(gray, 95)) if gray.size else 0.0
+    brightness = float(np.percentile(gray, 95)) if gray.size else 0.0
+    # The right edge of the OCR strip can include bright signup artwork.
+    # Keep a wide crop for reading text, but corroborate its light level on exposed HUD.
+    exposed = crop[:, :round(crop.shape[1] * 305 / 430)]
+    _, _, gacha = relative_roi_frame(frame, HOME_GACHA_OCR_RELATIVE_ROI)
+    if exposed.size and gacha.size:
+        hud = max(np.percentile(to_gray(exposed), 95), np.percentile(to_gray(gacha), 95))
+        brightness = min(brightness, float(hud))
+    return brightness
 
 
-def read_home_signals(frame, vision, brightness_threshold: float, ocr_name: str, report):
+def login_reward_calendar(text):
+    if "登录活动" not in text:
+        return False
+    days = {int(day) for day in re.findall(r"第([0-9]{1,2})天", text)}
+    return any(day + 1 in days and day + 2 in days for day in days)
+
+
+def home_popup_kind(text):
+    if "关闭弹窗" in text and (
+        "礼包菜单" in text or "剩余时间结束" in text or ("确认" in text and "取消" in text)
+    ):
+        return "关闭弹窗"
+    if "反复战斗结果" in text:
+        return "反复战斗结果"
+    if (
+        ("首次倒数" in text or ("mega" in text and "sale" in text))
+        and "购买" in text
+        and ("剩余时间" in text or "限购" in text)
+    ):
+        return "限时礼包"
+    return None
+
+
+def _result_close_point(frame, title):
+    """Project the dark panel's four edges around the OCR title before looking for its X."""
+    x, y, w, h = title
+    cx, cy = x + w / 2, y + h / 2
+    gray = to_gray(frame)
+    step = max(1, round(gray.shape[0] * 0.003))
+
+    def edge(image, start, end, band_start, band_end):
+        top, bottom = max(0, round(band_start)), min(image.shape[0], round(band_end))
+        left, right = max(step, round(start)), min(image.shape[1] - step, round(end))
+        if top >= bottom or left >= right:
+            return None
+        strip = image[top:bottom]
+        contrast = cv2.absdiff(
+            strip[:, left - step : right - step], strip[:, left + step : right + step]
+        )
+        scores = np.median(contrast, axis=0)
+        peak = int(scores.argmax())
+        return left + peak if scores[peak] >= 6 else None
+
+    left = edge(gray, cx - 2.25 * w, cx - 0.6 * w, cy + h, cy + 6 * h)
+    right = edge(gray, cx + 0.6 * w, cx + 2.25 * w, cy + h, cy + 6 * h)
+    if left is None or right is None:
+        return None
+    band = (left + 0.2 * w, right - 0.2 * w)
+    top = edge(gray.T, cy - 3.2 * h, cy - 0.6 * h, *band)
+    bottom = edge(gray.T, cy + 6 * h, cy + 17 * h, *band)
+    if top is None or bottom is None:
+        return None
+    return modal_close_glyph(frame, (left, top, right - left, bottom - top))
+
+
+def home_popup_target(kind, frame, boxes):
+    """Return a same-frame dismiss point and any result evidence. An unsafe point stays empty."""
+    height, width = frame.shape[:2]
+    labels = [(normalize_ocr_text(box.name), _box_geometry(box)) for box in boxes]
+    text = "".join(label for label, _ in labels)
+    if home_popup_kind(text) != kind:
+        return None, None, ""
+    point = None
+    count = None
+    summary = ""
+    if kind == "关闭弹窗":
+        centers = {}
+        for label, rect in labels:
+            if label in ("取消", "确认") and rect:
+                x, y, w, h = rect
+                if w > 0 and h > 0:
+                    centers[label] = ((x + w / 2) / width, (y + h / 2) / height)
+        cancel, confirm = centers.get("取消"), centers.get("确认")
+        if (
+            any(label == kind for label, _ in labels)
+            and ("礼包菜单" in text or "剩余时间结束" in text)
+            and cancel
+            and confirm
+            and cancel[0] < confirm[0]
+            and abs(cancel[1] - confirm[1]) < 0.02
+        ):
+            point = confirm
+    elif kind == "限时礼包":
+        _, _, margin = relative_roi_frame(frame, (0, .475, .025, .525))
+        buy_button = any(
+            re.fullmatch(r"购买(?:[\W_]*(?:us)?[$¥￥＄]?[\d.,]+)?", label) for label, _ in labels
+        )
+        if (
+            buy_button
+            and not any(label in ("取消", "确认", "关闭弹窗") for label, _ in labels)
+            and all(rect and rect[0] > 0.15 * width for _, rect in labels)
+            and margin.size and np.max(to_gray(margin)) <= 64 and np.std(to_gray(margin)) <= 12
+        ):
+            point = HOME_MODAL_BACKDROP_POINT
+    else:
+        title = next((rect for label, rect in labels if label == kind), None)
+        completed = re.search(r"已完成(\d+)次的战斗", text)
+        if title and (completed or "攻击战绩" in text):
+            point = _result_close_point(frame, title)
+            count = int(completed[1]) if completed else None
+            summary = "，".join(
+                match[0]
+                for pattern in (r"已完成\d+次", r"\d+胜\d+负", r"[+-]积分\d+|积分[+-]\d+")
+                if (match := re.search(pattern, text))
+            )
+    if point is not None and near_home_purchase(point, boxes, width, height):
+        point = None
+    return point, count, summary
+
+
+def near_home_purchase(point, boxes, width, height):
+    for box in boxes:
+        if not re.search(r"购买|支付|[$¥￥＄]", normalize_ocr_text(box.name)):
+            continue
+        rect = _box_geometry(box)
+        if not rect:
+            return True
+        x, y, w, h = rect
+        if (x / width - .02 <= point[0] <= (x + w) / width + .02
+                and y / height - .02 <= point[1] <= (y + h) / height + .02):
+            return True
+    return False
+
+
+def read_home_center(frame, vision):
+    region = RETURN_HOME_ANNOUNCEMENT_OCR_REGION
+    reader = getattr(vision, "ocr_boxes", None)
+    if reader is None:
+        return normalize_ocr_text(vision.ocr_text(frame, "返回主页公告", relative_roi=region)), ()
+    boxes = reader(frame, "返回主页公告", relative_roi=region)
+    return normalize_ocr_text(" ".join(box.name for box in boxes)), boxes
+
+
+def read_home_announcement(frame, vision, gacha, notice=None):
+    if notice is None:
+        notice, _ = read_home_center(frame, vision)
+    update_notice = "更新" in notice and "抢先看" in notice
+    ad_labels = ("7天内不再显示", "前往查看")
+    advertisement = all(label in notice for label in ad_labels)
+    if not update_notice and not advertisement and (
+        "7天" in notice or home_gacha_ocr_matches(gacha)
+    ):
+        right_text = normalize_ocr_text(vision.ocr_text(
+            frame, "主页广告右侧", relative_roi=RETURN_HOME_AD_RIGHT_OCR_REGION, target_height=0,
+        ))
+        advertisement = all(label in right_text for label in ad_labels)
+    return notice, update_notice, advertisement
+
+
+def read_home_signals(frame, vision, brightness_threshold: float, ocr_name: str, report,
+                      *, check_center=False, center_sample=None):
     """Read all home anchors from one supplied frame. Input is owned by the caller."""
     left_text = vision.ocr_text(
         frame,
@@ -646,9 +806,24 @@ def read_home_signals(frame, vision, brightness_threshold: float, ocr_name: str,
     if confirmed and close is not None:
         report(f"{ocr_name} 遮挡", "已识别居中弹窗及关闭叉")
         confirmed = False
+    if confirmed and (check_center or panel is not None or _saturated_home_center(frame)):
+        notice, boxes = read_home_center(frame, vision)
+        if center_sample is not None:
+            center_sample.append((notice, boxes))
+        if kind := home_popup_kind(notice):
+            report(f"{ocr_name} 遮挡", kind)
+            confirmed = False
     report(f"{ocr_name} 左列关键词", f"{left_hits}/{HOME_LEFT_COLUMN_REQUIRED_HITS}")
     report(f"{ocr_name} 亮度p95", f"{p95_brightness:.0f}")
     return confirmed, left_hits, p95_brightness, gacha_text
+
+
+def _saturated_home_center(frame):
+    _, _, crop = relative_roi_frame(frame, (.20, .22, .80, .78))
+    if not crop.size or crop.ndim != 3:
+        return False
+    hsv = cv2.cvtColor(crop[::4, ::4, :3], cv2.COLOR_BGR2HSV)
+    return np.mean((hsv[:, :, 1] >= 120) & (hsv[:, :, 2] >= 80)) > .45
 
 
 def _home_overlay(frame, brightness_threshold):
@@ -1139,13 +1314,15 @@ def modal_backdrop_point(
     height, width = frame.shape[:2]
     if bbox[0] < width * .05:
         return None
-    if not modal_overlay_dimmed(frame[:, :bbox[0]]):
+    edge = min(bbox[0], round(width * .15))
+    if edge <= 0 or not modal_overlay_dimmed(frame[:, :edge]):
         return None
-    margin = frame[round(height * .30):round(height * .70), :round(width * .03)]
+    # Exclude the window's outer border while retaining the entire area around the tap.
+    margin = frame[round(height * .30):round(height * .70), round(width * .002):round(width * .03)]
     if margin.size == 0:
         return None
     gray = to_gray(margin)
     # Dim background artwork can be textured; bright controls still veto this point.
     if np.max(gray) <= 64 and np.std(gray) <= 12:
-        return .01, .50
+        return HOME_MODAL_BACKDROP_POINT
     return None

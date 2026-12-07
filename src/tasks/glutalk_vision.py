@@ -100,6 +100,7 @@ CHOICE_KEYWORDS = ("选择", "选项", "确认", "确定", "下一步")
 DISMISS_KEYWORDS = ("点击画面即可返回", "关闭", "返回")
 
 _REMAINING_RE = re.compile(r"剩余相遇\s*[|｜丨:：]*\s*([0-3０-３])(?!\d)")
+_EXTRA_RE = re.compile(r"[+＋]\s*(\d{1,2})(?!\d|\s*[:：])")
 _UNREAD_RE = re.compile(r"未读消息\s*(\d+)")
 _DIALOGUE_END_RE = re.compile(
     r"(?:ep\d+)?[.．、]?\s*对话结[束来東]|对话完[成毕]",
@@ -167,7 +168,14 @@ def remaining_encounters(text: object) -> int | None:
     """Parse "今日的剩余相遇0" -> 0. None when OCR did not read the counter."""
     # Keep OCR box separators: "剩余相遇0 36:18" must not become quota 36.
     match = _REMAINING_RE.search(str(text))
-    return int(match.group(1)) if match else None
+    if match is None:
+        return None
+    free = int(match.group(1))
+    tail = str(text)[match.end():].lstrip()
+    if tail.startswith(("+", "＋")):
+        extra = _EXTRA_RE.match(tail)
+        return free + int(extra.group(1)) if extra else None
+    return free
 
 
 def unread_count(text: object) -> int | None:
@@ -328,6 +336,8 @@ def classify_talk_page(text: object) -> TalkView:
 
 
 def is_exhausted(text: object) -> bool:
+    if _REMAINING_RE.search(str(text)):
+        return remaining_encounters(text) == 0
     return bool(matched_keywords(text, EXHAUSTED_KEYWORDS))
 
 
@@ -537,6 +547,7 @@ def _blue_reply_pill_point(
     frame,
     roi: tuple[float, float, float, float],
     min_y: float = 0.0,
+    labels: list | None = None,
 ) -> tuple[float, float] | None:
     """Locate the wide sky-blue reply pill below '发送消息' when OCR misses '...'."""
     if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3:
@@ -564,12 +575,17 @@ def _blue_reply_pill_point(
     min_w = 0.14 * width
     min_h, max_h = 0.020 * height, 0.085 * height
     for idx in range(1, count):
-        _, _, bw, bh, area = stats[idx]
+        left, top, bw, bh, area = stats[idx]
         if bw < min_w or not (min_h <= bh <= max_h):
             continue
         if area / max(1, bw * bh) < 0.65:
             continue
         cx, cy = centroids[idx]
+        if labels is not None and not any(
+            left <= x * width - x1 < left + bw and top <= y * height - y1 < top + bh
+            for x, y in labels
+        ):
+            continue
         matches.append(((y1 + cy) / height, (x1 + cx) / width))
     if not matches:
         return None
@@ -585,6 +601,7 @@ def reply_button_point(
     *,
     require_send_control: bool = False,
     frame=None,
+    ended: bool = False,
 ) -> tuple[tuple[float, float] | None, str]:
     """Click target for the lower-right reply button of the selected chat."""
     send_points = [
@@ -598,12 +615,16 @@ def reply_button_point(
         return None, "尚未出现发送消息控件，等待聊天消息显示完成"
     send_y = min(point[1] for point in send_points) if send_points else 0.0
     candidates = []
+    if ended:
+        roi = (roi[0], roi[1], max(roi[2], .92), max(roi[3], .90))
     for box in boxes:
         raw = getattr(box, "name", "")
         name = _norm(raw)
         plain = _plain(raw)
         point = _point(box, width, height)
         if point is None or not _inside(point, roi):
+            continue
+        if require_send_control and point[1] <= send_y:
             continue
         if len(name) < 2:
             single_han = require_send_control and len(name) == 1 and "\u4e00" <= name <= "\u9fff"
@@ -624,6 +645,11 @@ def reply_button_point(
         if any(_norm(word) in name for word in REPLY_EXCLUDE_KEYWORDS):
             continue
         candidates.append((point[1], point[0], point, name))
+    if ended:
+        # With history visible, require an OCR label inside the current blue button.
+        labels = [point for _, _, point, _ in candidates]
+        pill = _blue_reply_pill_point(frame, roi, min_y=send_y, labels=labels) if labels else None
+        return (pill, "回复按钮：当前回复条") if pill else (None, "结束记录下未确认当前回复")
     if not candidates:
         if require_send_control and frame is not None:
             pill = _blue_reply_pill_point(frame, roi, min_y=send_y)
@@ -639,7 +665,7 @@ def encounter_confirmation_point(
 ) -> tuple[tuple[float, float] | None, str]:
     """Confirm only the observed free encounter dialog with a positive quota."""
     prompt = False
-    quota = None
+    quotas = set()
     confirms = []
     for box in boxes:
         name = _norm(getattr(box, "name", ""))
@@ -650,12 +676,30 @@ def encounter_confirmation_point(
             prompt = True
         match = re.fullmatch(r"可进行次数(\d+)次", name)
         if match and _inside(point, (.35, .45, .65, .60)):
-            quota = int(match.group(1))
+            quotas.add(int(match.group(1)))
         if name in ("确认", "确定") and _inside(point, (.50, .58, .64, .68)):
             confirms.append(point)
-    if not prompt or quota is None or not 1 <= quota <= 3 or len(confirms) != 1:
-        return None, "相遇确认窗缺少明确提示、免费次数或唯一确认按钮"
+    if not prompt or len(quotas) != 1 or len(confirms) != 1:
+        return None, "相遇确认窗缺少明确提示、次数或唯一确认按钮"
+    quota = quotas.pop()
+    if not 1 <= quota <= 99:
+        return None, "相遇确认窗的可进行次数无效"
     return confirms[0], f"确认相遇事件，可进行次数{quota}次"
+
+
+def encounter_popup(text: object) -> bool:
+    normalized = _norm(text)
+    return "是否要进行相遇事件" in normalized or (
+        "跳过对话" in normalized and "可通过格鲁talk简介相遇事件" in normalized
+    )
+
+
+def popup_cancel_point(boxes, width, height):
+    points = [
+        point for box in boxes if _norm(getattr(box, "name", "")) == "取消"
+        and (point := _point(box, width, height)) and _inside(point, (.30, .52, .70, .76))
+    ]
+    return points[0] if len(points) == 1 else None
 
 
 def dialogue_decision(

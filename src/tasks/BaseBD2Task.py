@@ -6,10 +6,12 @@ from enum import Enum
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable
+from weakref import ref
 
 import cv2
 import numpy as np
 from ok import BaseTask, Box, Logger
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from PIL import Image
 
@@ -22,21 +24,38 @@ from src.diagnostics.runtime import (
     task_error,
     task_stopped,
 )
-from src.interaction.BD2Interaction import InputTargetChanged, retry_unsent_step
+from src.interaction.BD2Interaction import (
+    BD2Interaction,
+    InputTargetChanged,
+    PointerInputInterrupted,
+    UnsentInputRetry,
+    retry_unsent_step,
+)
 from src.scene.BD2Scene import BD2Scene
 from src.scene.ScreenPosition import ScreenPosition
+from src.tasks.pvp_background import (
+    BACKGROUND_INDICATOR_ROI,
+    is_mirror_wars_repeat_result,
+    recent_cartridge_state,
+    stop_auto_battle_cancel_point,
+)
 from src.tasks.task_notifications import log_task_completion
 from src.utils.activity_screen import ActivityScreen
+from src.utils.calibration import HD_720
 from src.utils.home_confirmation import (
     HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT,
     HOME_DIMMED_P95_THRESHOLD_DEFAULT,
+    HOME_LEFT_COLUMN_OCR_RELATIVE_ROI,
     HOME_LEFT_COLUMN_REQUIRED_HITS,
-    RETURN_HOME_ANNOUNCEMENT_KEYWORD_GROUPS,
     RETURN_HOME_ANNOUNCEMENT_MAX_CLICKS,
-    RETURN_HOME_ANNOUNCEMENT_OCR_REGION,
     SCENE_HOME_BUTTON_STABILITY_RATIO,
     home_gacha_ocr_matches,
+    home_left_column_hits,
+    home_left_column_p95_brightness,
+    home_popup_kind,
+    home_popup_target,
     home_temporary_announcement_detected,
+    login_reward_calendar,
     modal_backdrop_point,
     modal_cancel_point,
     modal_close_point,
@@ -44,8 +63,11 @@ from src.utils.home_confirmation import (
     modal_overlay_dimmed,
     modal_overlay_p95,
     modal_panel_bbox,
+    near_home_purchase,
     news_back_point,
     news_page_detected,
+    read_home_announcement,
+    read_home_center,
     read_home_signals,
     scene_fixed_home_point,
     scene_home_button_point,
@@ -129,9 +151,37 @@ class _PendingOverlay:
 
 
 class CartridgeSpecialPageResult(Enum):
+    SQUARE_REACHED = "square_reached"
     ABSENT = "absent"
     HANDLED = "handled"
     BLOCKED = "blocked"
+    STOP_DIALOG_CANCELLED = "stop_dialog_cancelled"
+    BLOCKED_BG_RUNNING = "blocked_bg_running"
+    REPEAT_RESULT_SEEN = "repeat_result_seen"
+
+
+@dataclass(eq=False)
+class _HomeModalClose:
+    bbox: tuple[int, int, int, int] | None
+    point: tuple[float, float]
+    action: str
+    sample: np.ndarray
+
+    def key(self, frame_height):
+        panel = tuple(round(v / frame_height, 2) for v in self.bbox) if self.bbox else None
+        return self.action, round(self.point[0], 2), round(self.point[1], 2), panel
+
+    def panel_changed(self, previous: np.ndarray) -> bool:
+        difference = cv2.absdiff(self.sample, previous)
+        return float(np.mean(difference)) > 3 or float(np.mean(difference > 20)) > .03
+
+    @staticmethod
+    def sample_panel(frame, bbox):
+        region = frame
+        if bbox:
+            x, y, width, height = bbox
+            region = frame[y:y + height, x:x + width]
+        return cv2.resize(to_gray(region), (48, 32), interpolation=cv2.INTER_AREA)
 
 
 @dataclass(frozen=True)
@@ -155,9 +205,18 @@ class HomeModalStuck(RuntimeError):
     """The home overlay is still intercepting input after bounded dismiss attempts."""
 
 
+class FrameContextUnstable(TimeoutError):
+    input_not_dispatched = True
+
+
+class GameFrameUnavailable(RuntimeError):
+    """The capture completed without a game frame."""
+
+
 class BaseBD2Task(BaseTask):
     DEFAULT_MOVE = False
     return_home_after_run = True
+    _last_home_overlay_click_ns = None
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -186,7 +245,7 @@ class BaseBD2Task(BaseTask):
         self.default_config.update(
             {
                 "识别成功后等待秒数": 1.0,
-
+                "后台PVP经珍藏集绕行": True,
             }
         )
         self.config_description.update(
@@ -194,6 +253,7 @@ class BaseBD2Task(BaseTask):
                 "识别成功后等待秒数": "识别成功后，执行下一步点击或切换操作前等待多久。",
             }
         )
+        self.config_type["后台PVP经珍藏集绕行"] = {"hidden": True}
 
     def log_completion(self, message: str) -> None:
         """Publish a completion popup unless this task is running as a batch child."""
@@ -274,9 +334,9 @@ class BaseBD2Task(BaseTask):
                 self._frame_input_context = context
                 break
         else:
-            raise TimeoutError("截图期间游戏窗口或输入环境反复变化，未取得可用游戏画面。")
+            raise FrameContextUnstable("截图期间游戏窗口或输入环境反复变化，未取得可用游戏画面。")
         if frame is None:
-            raise RuntimeError("未能从 BD2 截取画面。")
+            raise GameFrameUnavailable("未能从 BD2 截取画面。")
 
         observe_frame(self, frame)
         scene = getattr(self.executor, "scene", None)
@@ -476,10 +536,12 @@ class BaseBD2Task(BaseTask):
         scene_clicks = 0
         self._scene_home_point = None
         activity_clicks = {}
-        not_sent_retries = 0
+        input_retry = UnsentInputRetry()
         failure_reason = "未能确认主页或返回控件。"
 
-        for step in range(1, step_limit + 1):
+        step = 0
+        while step < step_limit:
+            step += 1
             try:
                 frame = self.capture_frame()
             except (TaskDisabledException, FinishedException):
@@ -608,7 +670,8 @@ class BaseBD2Task(BaseTask):
                     f"点击{detail}。"
                 )
                 try:
-                    self.operate_click(
+                    input_retry.call(
+                        self.operate_click,
                         x,
                         y,
                         name="自动返回主页-房子",
@@ -617,15 +680,15 @@ class BaseBD2Task(BaseTask):
                 except (TaskDisabledException, FinishedException):
                     raise
                 except Exception as exc:
-                    if getattr(exc, "input_not_dispatched", False) and not_sent_retries < 1:
-                        # Nothing was pressed; re-locate on the next step instead of giving up.
-                        not_sent_retries += 1
-                        self.info_set("自动返回主页", "点击未发送，重新识别后补点（1/1）")
+                    if input_retry.allow(exc):
+                        step -= 1
+                        self.info_set("自动返回主页", "点击未发送，重新识别返回控件")
                         self.sleep(0.5)
                         continue
                     failure_reason = f"点击房子按钮失败：{exc}"
                     break
                 acted = True
+                input_retry = UnsentInputRetry()
                 if is_scene_point:
                     scene_clicks += 1
                 continue
@@ -688,6 +751,9 @@ class BaseBD2Task(BaseTask):
             float(self.config.get("返回主页动作确认秒数", 5.0)),
         )
         deadline = monotonic() + timeout
+        previous = None
+        passive_frames_left = 2
+        initial_click = self._last_home_overlay_click_ns
         while True:
             try:
                 frame = self.capture_frame()
@@ -695,16 +761,66 @@ class BaseBD2Task(BaseTask):
                 raise
             except Exception:
                 return False
+            if frame is None:
+                return False
             signals = self._read_home_confirmation_signals(frame, "返回主页收尾")
             if signals[0]:
                 self._auto_return_home_cooldown_until = 0.0
                 self.log_info("自动返回主页：已回到主页。")
                 return True
-            if monotonic() >= deadline:
-                return False
-            if not self.dismiss_home_announcement(frame, signals, "返回主页收尾"):
-                self.dismiss_blocking_modal(frame, context="自动返回主页收尾")
+            if monotonic() < deadline:
+                if not self.dismiss_home_announcement(frame, signals, "返回主页收尾"):
+                    self.dismiss_blocking_modal(frame, context="自动返回主页收尾")
+            elif self._last_home_overlay_click_ns != initial_click:
+                passive_frames_left -= 1
+                if passive_frames_left == 0:
+                    return False
+            else:
+                observation = self._late_home_announcement(frame, signals)
+                if observation is None:
+                    return False
+                identity, close = observation
+                if previous is None:
+                    previous = identity, close.sample
+                else:
+                    if identity != previous[0] or close.panel_changed(previous[1]):
+                        return False
+                    self._dismiss_home_modal_close(
+                        close, frame.shape[0], "返回主页收尾连续两帧确认公告",
+                    )
+                    if self._last_home_overlay_click_ns == initial_click:
+                        return False
             self.sleep(0.5)
+
+    def _late_home_announcement(self, frame, signals):
+        _, hits, brightness, gacha = signals
+        threshold = self._home_p95_threshold()
+        if (0 < hits < HOME_LEFT_COLUMN_REQUIRED_HITS and frame.shape[0] <= HD_720.height
+                and brightness < threshold and home_gacha_ocr_matches(gacha)):
+            left = self._quick_vision().ocr_text(
+                frame, "返回主页收尾 左列复读", relative_roi=HOME_LEFT_COLUMN_OCR_RELATIVE_ROI,
+                ocr_scale=2.0,
+            )
+            hits = home_left_column_hits(left)
+        if not home_temporary_announcement_detected(
+            left_hits=hits, required_left_hits=HOME_LEFT_COLUMN_REQUIRED_HITS,
+            brightness=brightness, brightness_threshold=threshold,
+            gacha_ocr_text=gacha,
+        ):
+            return None
+        bbox = modal_panel_bbox(frame)
+        if bbox is None or home_left_column_p95_brightness(frame, bbox) >= threshold:
+            return None
+        _, update_notice, advertisement = read_home_announcement(frame, self._quick_vision(), gacha)
+        if not (update_notice or advertisement):
+            return None
+        close = self._home_modal_close_target(
+            frame, bbox, dimmed_home=True, backdrop_only=not update_notice,
+        )
+        if close is None:
+            return None
+        identity = (frame.shape[:2], update_notice, close.key(frame.shape[0]))
+        return identity, close
 
     def _finish_auto_return_failure(self, reason: str, *, notify: bool) -> bool:
         cooldown = max(
@@ -887,45 +1003,59 @@ class BaseBD2Task(BaseTask):
         *,
         context: str = "自动返回主页",
         dimmed_home: bool = False,
+        backdrop_only: bool = False,
     ) -> bool:
         """Dismiss a verified home overlay and reconcile each dispatched click."""
         if frame is None:
             return False
-        now = monotonic()
-        frame_h, frame_w = frame.shape[:2]
         bbox = modal_panel_bbox(frame)
-        point = modal_close_point(bbox, frame_w, frame_h, frame=frame)
-        action = "右上角关闭"
-        if point is None and (bbox is not None or dimmed_home):
-            boxes = self._bd2_ocr_boxes(frame, "主页弹窗关闭文字")
-            point = modal_dismiss_text_point(boxes, frame_w, frame_h, bbox)
-            action = "关闭文字"
-        if point is None and dimmed_home and bbox is not None:
-            point = modal_backdrop_point(frame, bbox)
-            action = "最左侧空白遮罩"
-        if point is None:
+        close = self._home_modal_close_target(
+            frame, bbox, dimmed_home=dimmed_home, backdrop_only=backdrop_only,
+        )
+        if close is None:
             self._home_modal_unlocated = bbox is not None
             self.info_set("主页弹窗", f"{context}：面板 {bbox}，未定位到关闭叉号或安全关闭位置。")
             return False
-        self._home_modal_unlocated = False
+        return self._dismiss_home_modal_close(close, frame.shape[0], context)
 
-        # Compare the panel rather than animated home artwork.
-        if bbox is None:
-            region = frame
-        else:
-            x, y, width, height = bbox
-            region = frame[y:y + height, x:x + width]
-        sample = cv2.resize(to_gray(region), (48, 32), interpolation=cv2.INTER_AREA)
+    def _home_modal_close_target(
+        self, frame, bbox, *, dimmed_home, backdrop_only, calendar=False,
+    ) -> _HomeModalClose | None:
+        frame_h, frame_w = frame.shape[:2]
+        if calendar and bbox is not None:
+            x, y, w, h = bbox
+            backdrop_only = x <= 0 or y <= 0 or x + w >= frame_w or y + h >= frame_h
+        point = None if backdrop_only else modal_close_point(bbox, frame_w, frame_h, frame=frame)
+        action = "右上角关闭"
+        if (not calendar and not backdrop_only and point is None
+                and (bbox is not None or dimmed_home)):
+            boxes = self._bd2_ocr_boxes(frame, "主页弹窗关闭文字")
+            point = modal_dismiss_text_point(boxes, frame_w, frame_h, bbox)
+            action = "关闭文字"
+        if point is None and (dimmed_home or backdrop_only) and bbox is not None:
+            point = modal_backdrop_point(frame, bbox)
+            action = "最左侧空白遮罩"
+            if calendar and point is not None:
+                boxes = self.ocr(frame=frame, threshold=.2, log=False, name="签到卡支付区域")
+                if near_home_purchase(point, boxes, frame_w, frame_h):
+                    return None
+        if point is None:
+            return None
+
+        sample = _HomeModalClose.sample_panel(frame, bbox)
+        return _HomeModalClose(bbox, point, action, sample)
+
+    def _dismiss_home_modal_close(self, close, frame_h, context):
+        bbox, point, action = close.bbox, close.point, close.action
+        self._home_modal_unlocated = False
+        now = monotonic()
         retry = getattr(self, "_home_modal_retry", None)
         previous = getattr(self, "_home_modal_before_click", None)
         if retry is None:
             retry = self._home_modal_retry = RepeatedAction()
-        if previous is not None:
-            difference = cv2.absdiff(sample, previous)
-            if float(np.mean(difference)) > 3 or float(np.mean(difference > 20)) > .03:
-                retry.reset()
-        panel_key = tuple(round(v / frame_h, 2) for v in bbox) if bbox else None
-        key = (action, round(point[0], 2), round(point[1], 2), panel_key)
+        if previous is not None and close.panel_changed(previous):
+            retry.reset()
+        key = close.key(frame_h)
         total = getattr(self, "_home_modal_clicks", 0)
         edges = getattr(self, "_home_modal_edge_clicks", 0)
         backdrop = action == "最左侧空白遮罩"
@@ -938,19 +1068,27 @@ class BaseBD2Task(BaseTask):
             return True
         self.info_set("主页弹窗", f"{context}：面板 {bbox}，点击{action} {point}")
         self.log_info(f"{context}：点击{action} {point}，等待下一帧确认弹窗关闭。")
+        input_retry = getattr(self, "_home_modal_input_retry", None)
+        if input_retry is None:
+            input_retry = self._home_modal_input_retry = UnsentInputRetry()
         try:
-            dispatched = self.operate_click(
-                *point, name="主页弹窗关闭", after_sleep=0.6, require_fresh_target=True,
+            dispatched = input_retry.call(
+                self.operate_click, *point, name="主页弹窗关闭", after_sleep=0.6,
+                require_fresh_target=True,
             )
-        except InputTargetChanged:
+        except InputTargetChanged as error:
+            if not input_retry.allow(error):
+                raise
             self.sleep(0.2)
             return True
         if dispatched is False:
             return False
         self._last_home_modal_close_at = monotonic()
-        self._home_modal_before_click = sample
+        self._last_home_overlay_click_ns = time.monotonic_ns()
+        self._home_modal_before_click = close.sample
         self._home_modal_clicks = total + 1
         self._home_modal_edge_clicks = edges + int(backdrop)
+        self._home_modal_input_retry = None
         retry.dispatched(key)
         return True
 
@@ -993,6 +1131,10 @@ class BaseBD2Task(BaseTask):
             self.log_info(f"{context}：弹窗按钮 OCR 失败：{exc}")
             return False
 
+        kind = home_popup_kind(normalize_ocr_text(" ".join(box.name for box in boxes)))
+        if kind:
+            _, center_boxes = read_home_center(frame, self._quick_vision())
+            return self._dismiss_known_home_popup(frame, center_boxes, context, kind)
         point = modal_cancel_point(boxes, frame_w, frame_h)
         if point is None:
             return False
@@ -1142,13 +1284,20 @@ class BaseBD2Task(BaseTask):
             f"{context}：检测到新闻/公告整页，点击左上角返回 "
             f"x={point[0]:.2%}, y={point[1]:.2%}。"
         )
-        self.operate_click(
+        dispatched = self.operate_click(
             point[0],
             point[1],
             name="新闻页返回",
             after_sleep=0.8,
         )
+        if dispatched is not False:
+            self._last_home_overlay_click_ns = time.monotonic_ns()
         return True
+
+    def quick_switch_panel(self):
+        from src.tasks.quick_switch_panel import QuickSwitchPanel
+
+        return QuickSwitchPanel(self, self._quick_vision())
 
     def _quick_vision(self):
         from src.tasks.map_trade.vision import Vision
@@ -1160,16 +1309,49 @@ class BaseBD2Task(BaseTask):
         return vision
 
     def _read_home_confirmation_signals(self, frame, ocr_name: str):
+        center = []
+        pending = getattr(self, "_pending_home_pvp_result", None)
+        verifying = bool(getattr(self, "_known_popup_attempts", None)) or pending is not None
         signals = read_home_signals(
             frame, self._quick_vision(), self._home_p95_threshold(), ocr_name, self.info_set,
+            check_center=getattr(self, "_check_home_center", False) or verifying,
+            center_sample=center,
         )
+        self._check_home_center = False
+        self._home_center_sample = (ref(frame), center[0]) if center else None
         if signals[0]:
+            if verifying and (not center or not center[0][0]):
+                return (False, *signals[1:])
+            if pending:
+                self._note_dismissed_pvp_result()
             self._reset_home_modal_attempts()
             self._update_notice_clicks = 0
         return signals
 
+    def _reset_home_session_state(self):
+        self._auto_return_home_cooldown_until = 0.0
+        self._update_notice_clicks = 0
+        self._next_notice_click = 0.0
+        self._home_modal_unlocated = False
+        self._scene_home_point = None
+        self._check_home_center = False
+        self._blocking_modal_point = None
+        self._blocking_modal_repeats = 0
+        self._last_blocking_modal_at = 0.0
+        self._news_page_back_at = 0.0
+        self._last_home_modal_close_at = 0.0
+        self._reset_home_modal_attempts()
+
     def _reset_home_modal_attempts(self):
+        self._home_center_sample = None
+        self._known_popup_attempts = {}
+        self._known_popup_next_try = {}
+        self._pending_home_pvp_result = None
+        self._login_calendar_clicked_at = None
+        self._login_calendar_before_click = None
+        self._login_calendar_unlocated_since = None
         self._home_modal_retry = None
+        self._home_modal_input_retry = None
         self._home_modal_before_click = None
         self._home_modal_clicks = 0
         self._home_modal_edge_clicks = 0
@@ -1246,6 +1428,59 @@ class BaseBD2Task(BaseTask):
             self.log_warning(f"自动返回主页：左上角返回点击失败：{exc}")
             return False
 
+    def _operate_pointer_action(
+        self, action, *, block, restore_cursor, revalidate=None, on_retry=None,
+    ):
+        """Retry a single action only when the physical mouse event did not begin."""
+        interaction = getattr(self.executor, "interaction", None)
+        if not isinstance(interaction, BD2Interaction):
+            return self.operate(action, block=block, restore_cursor=restore_cursor)
+
+        origin = self._input_target_context()
+        if origin[1] is None or origin[1][1] is None:
+            raise InputTargetChanged("游戏窗口不可用，本次操作尚未发送")
+        read_frame = getattr(self.executor, "nullable_frame", None)
+        reference = read_frame() if read_frame is not None else None
+        if reference is None:
+            reference = getattr(self.executor, "_last_frame", None)
+        interrupted = False
+
+        def guarded_action():
+            current = self._input_target_context()
+            if current[1] is None or current[1][1] is None:
+                raise InputTargetChanged("游戏窗口不可用，本次操作尚未发送")
+            if interrupted or current[0] != origin[0]:
+                if current[1] != origin[1]:
+                    raise InputTargetChanged("等待期间游戏窗口已变化，本次操作尚未发送")
+                if revalidate is not None:
+                    revalidate()
+                elif reference is None or not np.array_equal(reference, self.capture_frame()):
+                    raise InputTargetChanged("等待期间游戏画面已变化，本次操作尚未发送")
+                if self._input_target_context()[1] != origin[1]:
+                    raise InputTargetChanged("重新核对时游戏窗口已变化，本次操作尚未发送")
+                if on_retry is not None:
+                    on_retry()
+            return action()
+
+        if not block:
+            return self.operate(guarded_action, block=False, restore_cursor=restore_cursor)
+
+        input_retry = UnsentInputRetry()
+        while True:
+            try:
+                return input_retry.call(
+                    self.operate, guarded_action, block=block, restore_cursor=restore_cursor,
+                )
+            except InputTargetChanged as error:
+                if not input_retry.allow(
+                    error, eligible=isinstance(error, PointerInputInterrupted),
+                ):
+                    raise
+                if not interrupted:
+                    self.info_set("输入状态", "鼠标或焦点变化，等待稳定后重新核对目标")
+                interrupted = True
+                interaction.wait_for_pointer_settle(self._wait_for_input)
+
     def operate_click(
         self,
         x: int | float | Box | list[Box] = -1,
@@ -1260,20 +1495,12 @@ class BaseBD2Task(BaseTask):
         vcenter=False,
         action_name=None,
         require_fresh_target=False,
+        retry_target=None,
+        retry_guard=None,
     ) -> Any:
         action_name = action_name or "operate_click"
         if not self._check_action_interval(action_name, interval):
             return False
-        try:
-            click_log = self._click_log_message(
-                x,
-                y,
-                int(self.width),
-                int(self.height),
-                str(name or action_name),
-            )
-        except Exception:
-            click_log = f"{name or action_name}: target={x!r},{y!r}"
         interaction = getattr(self.executor, "interaction", None)
         background_click = bool(
             interaction is not None
@@ -1281,6 +1508,19 @@ class BaseBD2Task(BaseTask):
             and interaction.background_click_enabled()
         )
         expected_context = getattr(self, "_frame_input_context", self._input_target_context())
+
+        def reread_target():
+            nonlocal x, y
+            point = retry_target()
+            if point is None:
+                raise InputTargetChanged("重新识别未确认原点击目标，本次点击尚未发送")
+            x, y = point
+
+        def refresh_context():
+            nonlocal expected_context
+            if retry_guard is not None and not retry_guard():
+                raise InputTargetChanged("等待期间提交条件已变化，本次点击尚未发送")
+            expected_context = self._input_target_context()
 
         def send():
             if require_fresh_target:
@@ -1302,11 +1542,19 @@ class BaseBD2Task(BaseTask):
                 vcenter=vcenter,
             )
 
-        result = self.operate(
+        result = self._operate_pointer_action(
             send,
             block=not background_click,
             restore_cursor=restore_cursor and not background_click,
+            revalidate=reread_target if retry_target is not None else None,
+            on_retry=refresh_context,
         )
+        try:
+            click_log = self._click_log_message(
+                x, y, int(self.width), int(self.height), str(name or action_name),
+            )
+        except Exception:
+            click_log = f"{name or action_name}: target={x!r},{y!r}"
         self.info_set("鼠标点击", click_log)
         if require_fresh_target:
             self.info_set("输入投递", f"{click_log}；调用已返回，等待游戏结果确认")
@@ -1341,6 +1589,10 @@ class BaseBD2Task(BaseTask):
         """Drag in the selected mouse mode."""
 
         interaction = getattr(self.executor, "interaction", None)
+        if isinstance(interaction, ChildSessionInteraction):
+            interaction.swipe(*start, *end, duration * 1000)
+            self.sleep(after_sleep)
+            return
         background = bool(
             interaction and hasattr(interaction, "background_click_enabled")
             and interaction.background_click_enabled()
@@ -1349,6 +1601,7 @@ class BaseBD2Task(BaseTask):
         def action():
             import win32api
             import win32con
+            import win32gui
 
             steps = max(6, round(duration / 0.03))
             if background:
@@ -1379,20 +1632,39 @@ class BaseBD2Task(BaseTask):
 
             start_abs = to_screen(start)
             end_abs = to_screen(end)
-            win32api.SetCursorPos(start_abs)
+            desktop = isinstance(interaction, BD2Interaction)
+            place_cursor = interaction.place_cursor if desktop else win32api.SetCursorPos
+            if desktop:
+                interaction.require_pointer_idle()
+                hit = win32gui.WindowFromPoint(start_abs)
+                window = interaction.hwnd_window
+                target = window.top_hwnd or window.hwnd
+                if not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != target:
+                    raise PointerInputInterrupted("游戏拖动起点被遮挡，本次拖动尚未发送")
+                foreground = win32gui.GetForegroundWindow()
+            place_cursor(start_abs)
             time.sleep(0.03)
+            if desktop:
+                interaction.require_pointer_idle(start_abs, foreground)
+                hit = win32gui.WindowFromPoint(start_abs)
+                if not hit or win32gui.GetAncestor(hit, win32con.GA_ROOT) != target:
+                    raise PointerInputInterrupted("游戏拖动起点被遮挡，本次拖动尚未发送")
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
             try:
+                previous = start_abs
                 for index in range(1, steps + 1):
+                    if desktop and win32api.GetCursorPos() != previous:
+                        raise RuntimeError("拖动期间用户移动了指针，已结束本次拖动")
                     ratio = index / steps
                     x = round(start_abs[0] + (end_abs[0] - start_abs[0]) * ratio)
                     y = round(start_abs[1] + (end_abs[1] - start_abs[1]) * ratio)
-                    win32api.SetCursorPos((x, y))
+                    previous = (x, y)
+                    place_cursor(previous)
                     time.sleep(duration / steps)
             finally:
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
-        self.operate(action, block=not background, restore_cursor=not background)
+        self._operate_pointer_action(action, block=not background, restore_cursor=not background)
         self.sleep(after_sleep)
 
     def scroll_client(
@@ -1414,13 +1686,14 @@ class BaseBD2Task(BaseTask):
         interaction = getattr(self.executor, "interaction", None)
         if interaction is None or not hasattr(interaction, "scroll"):
             raise RuntimeError("当前交互对象不支持鼠标滚轮")
-        background = bool(
+        background = isinstance(interaction, ChildSessionInteraction) or bool(
             hasattr(interaction, "background_click_enabled")
             and interaction.background_click_enabled()
         )
 
         def action():
             import win32api
+            import win32gui
 
             if hasattr(interaction, "force_activate"):
                 interaction.force_activate()
@@ -1428,13 +1701,20 @@ class BaseBD2Task(BaseTask):
                 interaction.try_activate()
             capture = getattr(interaction, "capture", None)
             if not background and capture is not None and hasattr(capture, "get_abs_cords"):
-                win32api.SetCursorPos(capture.get_abs_cords(x, y))
+                point = capture.get_abs_cords(x, y)
+                if isinstance(interaction, BD2Interaction):
+                    interaction.require_pointer_idle()
+                    foreground = win32gui.GetForegroundWindow()
+                    interaction.place_cursor(point)
+                    interaction.require_pointer_idle(point, foreground)
+                else:
+                    win32api.SetCursorPos(point)
             for index in range(wheel_count):
                 interaction.scroll(x, y, int(scroll_amount))
                 if index + 1 < wheel_count:
                     time.sleep(wheel_interval)
 
-        self.operate(action, block=not background, restore_cursor=not background)
+        self._operate_pointer_action(action, block=not background, restore_cursor=not background)
         self.sleep(after_sleep)
 
     def _sleep_after_recognition(self) -> None:
@@ -1449,6 +1729,16 @@ class BaseBD2Task(BaseTask):
         if confirmed or frame is None:
             self._update_notice_clicks = 0
             return False
+        vision = self._quick_vision()
+        sample = getattr(self, "_home_center_sample", None)
+        if sample and sample[0]() is frame:
+            notice, boxes = sample[1]
+        else:
+            notice, boxes = read_home_center(frame, vision)
+        if kind := home_popup_kind(notice):
+            return self._dismiss_known_home_popup(frame, boxes, context, kind)
+        if not notice and getattr(self, "_known_popup_attempts", None):
+            return True
         if brightness >= threshold:
             self._update_notice_clicks = 0
             # With bright HUD text, only a verified modal can veto same-frame home confirmation.
@@ -1457,24 +1747,35 @@ class BaseBD2Task(BaseTask):
                 return True
             return False
 
+        notice, update_notice, advertisement = read_home_announcement(frame, vision, gacha, notice)
+        if advertisement and not update_notice:
+            self.dismiss_home_modal_popup(frame, context=context, backdrop_only=True)
+            return True
+
         dimmed_home = home_temporary_announcement_detected(
             left_hits=hits, required_left_hits=HOME_LEFT_COLUMN_REQUIRED_HITS,
             brightness=brightness, brightness_threshold=threshold, gacha_ocr_text=gacha,
         )
+        if dimmed_home and not update_notice:
+            calendar = login_reward_calendar(notice)
+            if calendar or getattr(self, "_login_calendar_clicked_at", None) is not None:
+                if self._dismiss_login_calendar(frame, context, calendar):
+                    return True
+            else:
+                self._login_calendar_unlocated_since = None
         if dimmed_home and self.dismiss_home_modal_popup(frame, context=context, dimmed_home=True):
             return True
 
-        text = self._quick_vision().ocr_text(
-            frame, "返回主页公告", relative_roi=RETURN_HOME_ANNOUNCEMENT_OCR_REGION,
-        )
-        notice = normalize_ocr_text(text)
-        if any(all(word in notice for word in group)
-               for group in RETURN_HOME_ANNOUNCEMENT_KEYWORD_GROUPS):
+        if update_notice:
             clicks = getattr(self, "_update_notice_clicks", 0)
             now = monotonic()
             next_click = getattr(self, "_next_notice_click", 0.0)
             if clicks < RETURN_HOME_ANNOUNCEMENT_MAX_CLICKS and now >= next_click:
-                self.operate_click(*HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT, after_sleep=0.2)
+                dispatched = self.operate_click(
+                    *HOME_ANNOUNCEMENT_CLEAR_RELATIVE_POINT, after_sleep=0.2,
+                )
+                if dispatched is not False:
+                    self._last_home_overlay_click_ns = time.monotonic_ns()
                 self._update_notice_clicks = clicks + 1
                 self._next_notice_click = now + 1.0
             return True
@@ -1488,13 +1789,88 @@ class BaseBD2Task(BaseTask):
 
         if "7天" not in notice:
             return False
-        full_notice = normalize_ocr_text(self._quick_vision().ocr_text(frame, "返回主页公告全图"))
+        full_notice = normalize_ocr_text(vision.ocr_text(frame, "返回主页公告全图"))
         if "7天内不再显示" in full_notice and any(
             word in full_notice for word in ("事前预约", "事前預約")
         ):
             self.info_set("主页临时公告", f"{context}：发现预约公告，等待可识别的关闭控件。")
             return True
         return False
+
+    def _dismiss_known_home_popup(self, frame, boxes, context, kind):
+        attempts = getattr(self, "_known_popup_attempts", None)
+        if attempts is None:
+            attempts = self._known_popup_attempts = {}
+            self._known_popup_next_try = {}
+        if monotonic() < self._known_popup_next_try.get(kind, 0):
+            return True
+        used = attempts.get(kind, 0)
+        if used >= (3 if kind == "反复战斗结果" else 2):
+            self._save_flow_diagnostic("home_modal_stuck")
+            raise HomeModalStuck(f"{context}：{kind}经 {used} 次尝试仍未关闭，请手动检查。")
+        point, count, summary = home_popup_target(kind, frame, boxes)
+        attempts[kind] = used + 1
+        self._known_popup_next_try[kind] = monotonic() + 1.0
+        if point is None:
+            self.info_set("主页弹窗", f"{context}：等待可确认的{kind}关闭控件。")
+            return True
+        dispatched = self.operate_click(
+            *point, name=f"关闭{kind}", after_sleep=.2, require_fresh_target=True,
+        )
+        if dispatched is not False:
+            self._last_home_overlay_click_ns = time.monotonic_ns()
+            if kind == "反复战斗结果" and count:
+                text = normalize_ocr_text(" ".join(str(box.name) for box in boxes))
+                self._pending_home_pvp_result = count, summary, is_mirror_wars_repeat_result(text)
+        return True
+
+    def _note_dismissed_pvp_result(self):
+        from src.tasks.PVPTask import PVPTask
+
+        count, summary, mirror = self._pending_home_pvp_result
+        pvp = self if isinstance(self, PVPTask) else None
+        if pvp is None and getattr(self, "_executor", None) is not None:
+            pvp = self.executor.get_task_by_class(PVPTask)
+        if pvp is not None:
+            pvp.info_set("PVP 后台战报", summary)
+            if mirror:
+                pvp.note_background_result(count)
+        self._pending_home_pvp_result = None
+        self.log_info(f"已关闭反复战斗结果：{summary}")
+
+    def _dismiss_login_calendar(self, frame, context, calendar=True):
+        clicked_at = getattr(self, "_login_calendar_clicked_at", None)
+        now = monotonic()
+        bbox = modal_panel_bbox(frame)
+        if clicked_at is not None:
+            before = self._login_calendar_before_click
+            if not before.panel_changed(before.sample_panel(frame, bbox)):
+                if now - clicked_at < 1.0:
+                    return True
+                self._save_flow_diagnostic("home_modal_stuck")
+                raise HomeModalStuck(f"{context}：签到卡点击后画面未变化，请手动检查。")
+            self._login_calendar_clicked_at = self._login_calendar_before_click = None
+            if not calendar:
+                return False
+        close = self._home_modal_close_target(
+            frame, bbox, dimmed_home=True, backdrop_only=False, calendar=True,
+        )
+        if close is None:
+            since = getattr(self, "_login_calendar_unlocated_since", None)
+            if since is None:
+                self._login_calendar_unlocated_since = now
+            elif now - since >= 12:
+                self._save_flow_diagnostic("home_modal_stuck")
+                raise HomeModalStuck(f"{context}：签到卡超过 12 秒未确认关闭位置，请手动检查。")
+            self.info_set("主页弹窗", "已识别登录签到卡，等待可确认的关闭位置。")
+            return True
+        self._login_calendar_unlocated_since = None
+        previous = getattr(self, "_last_home_overlay_click_ns", None)
+        self._dismiss_home_modal_close(close, frame.shape[0], context)
+        if getattr(self, "_last_home_overlay_click_ns", None) != previous:
+            self._login_calendar_clicked_at = monotonic()
+            self._login_calendar_before_click = close
+        return True
 
     def _frame_confirms_home(self, frame, name: str) -> bool:
         return self._read_home_confirmation_signals(frame, name)[0]
@@ -1510,6 +1886,8 @@ class BaseBD2Task(BaseTask):
         deadline = self._active_time(monotonic) + max(0.0, timeout)
         next_click = 0.0
         clicks = 0
+        unsent = UnsentInputRetry()
+        self._check_home_center = True
         while True:
             frame = self.capture_frame()
             signals = self._read_home_confirmation_signals(frame, name)
@@ -1519,7 +1897,17 @@ class BaseBD2Task(BaseTask):
             if clicks and now >= deadline:
                 break
             if not self.dismiss_home_announcement(frame, signals, name):
-                if exit_scene and clicks < max_clicks and now >= next_click and exit_scene(frame):
+                if exit_scene and clicks < max_clicks and now >= next_click:
+                    try:
+                        exited = unsent.call(exit_scene, frame)
+                    except InputTargetChanged as error:
+                        if not unsent.allow(error):
+                            raise
+                        self.info_set("输入恢复", f"{name}：退出未发送，重新识别（{unsent.used}）")
+                        exited = False
+                else:
+                    exited = False
+                if exited:
                     clicks += 1
                     now = self._active_time(monotonic)
                     if clicks == 1:
@@ -1535,13 +1923,13 @@ class BaseBD2Task(BaseTask):
             return self.recover_daily_home()
         return False
 
-    def click_relocating_unsent(self, click: Callable[[], Any], attempts: int = 2):
+    def click_relocating_unsent(self, click: Callable[[], Any]):
         """Click, and when the input layer proved nothing was sent, re-locate and retry.
 
         The retry re-runs the whole locate step on a fresh frame, so a window that lost
         the foreground (or moved) is found again instead of replaying old coordinates.
         """
-        return retry_unsent_step(self, click, attempts=attempts)
+        return retry_unsent_step(self, click)
 
     def _click_recent_cartridge_entry(self):
         """Click the fixed recent-cartridge entry, retrying only an unsent input.
@@ -1561,51 +1949,93 @@ class BaseBD2Task(BaseTask):
         confirm_quick_switch_page: Callable[[], bool],
         *,
         entry_ready: Callable[[], bool] | None = None,
-    ) -> bool:
+        accept_square: bool = False,
+    ) -> bool | CartridgeSpecialPageResult:
         """Open the recent cartridge, click quick-switch, and confirm its page."""
-        if not ensure_home():
-            return False
+        from src.tasks.PVPTask import PVPTask
 
-        try:
-            recent_cartridge_is_pvp = self._recent_cartridge_is_pvp()
-        except RuntimeError as exc:
-            self.info_set("最近卡带 PVP 模板错误", str(exc))
-            self.log_warning(str(exc), notify=True)
-            return False
-
-        self._sleep_after_recognition()
-        self.info_set("当前阶段", "点击最近卡带")
-        self._click_recent_cartridge_entry()
-        entry_options = (
-            {"entry_ready": entry_ready}
-            if entry_ready is not None and not recent_cartridge_is_pvp else {}
-        )
-        special_pages = self._handle_recent_cartridge_special_pages(
-            allow_pvp_pages=recent_cartridge_is_pvp,
-            **entry_options,
-        )
-        if special_pages is CartridgeSpecialPageResult.BLOCKED:
-            self._save_flow_diagnostic("cartridge_quick_switch_failed")
-            return False
-        self.info_set("当前阶段", "寻找快速切换按钮")
-        quick_switch_opened = click_quick_switch()
-        if not quick_switch_opened:
-            special_pages = self._handle_recent_cartridge_special_pages(
-                allow_pvp_pages=recent_cartridge_is_pvp,
-                **entry_options,
-            )
-            if special_pages is CartridgeSpecialPageResult.BLOCKED:
-                self._save_flow_diagnostic("cartridge_quick_switch_failed")
+        pvp = None
+        if not isinstance(self, PVPTask) and getattr(self, "_executor", None) is not None:
+            pvp = self.executor.get_task_by_class(PVPTask)
+        quick_switch_opened = False
+        home_ready = False
+        config = getattr(self, "config", None) or {}
+        detour_available = not isinstance(self, PVPTask) and config.get("后台PVP经珍藏集绕行", True)
+        # Repeat results and lost entry clicks share the same two-click budget.
+        for attempt in range(2):
+            if not home_ready and not ensure_home():
                 return False
+            home_ready = False
+            if attempt == 0 and pvp is not None and pvp.background_pvp_pending():
+                state = pvp.poll_background_pvp(allow_claim=True)
+                if state in ("done", "pending") and not ensure_home():
+                    return False
+            try:
+                state = self._recent_cartridge_state()
+                if state.bg_completed and pvp is not None:
+                    if pvp.poll_background_pvp(allow_claim=True) != "done" or not ensure_home():
+                        self._save_flow_diagnostic("background_report_unconfirmed")
+                        return False
+                    state = self._recent_cartridge_state()
+            except RuntimeError as exc:
+                self.info_set("最近卡带 PVP 模板错误", str(exc))
+                self.log_warning(str(exc), notify=True)
+                return False
+            recent_cartridge_is_pvp = state.recent_pvp
+            pending = pvp is not None and pvp.background_pvp_pending()
+            if recent_cartridge_is_pvp and (state.bg_running or pending):
+                if detour_available:
+                    detour_available = False
+                    result = self._try_collection_route(confirm_quick_switch_page, accept_square)
+                    if result:
+                        return result
+                if not self._wait_for_cartridge_pvp(pvp, pending, ensure_home):
+                    return False
+
+            self._sleep_after_recognition()
+            self.info_set("当前阶段", "点击最近卡带")
+            self._click_recent_cartridge_entry()
+            entry_options = (
+                {"entry_ready": entry_ready}
+                if entry_ready is not None and not recent_cartridge_is_pvp else {}
+            )
+            special_pages = self._handle_recent_cartridge_special_pages(
+                allow_pvp_pages=recent_cartridge_is_pvp, **entry_options,
+            )
+            if special_pages in (CartridgeSpecialPageResult.ABSENT,
+                                 CartridgeSpecialPageResult.HANDLED):
+                self.info_set("当前阶段", "寻找快速切换按钮")
+                quick_switch_opened = click_quick_switch()
+                if quick_switch_opened:
+                    break
+                special_pages = self._handle_recent_cartridge_special_pages(
+                    allow_pvp_pages=recent_cartridge_is_pvp, **entry_options,
+                )
+            if (special_pages is CartridgeSpecialPageResult.STOP_DIALOG_CANCELLED
+                    and detour_available and not recent_cartridge_is_pvp):
+                if not ensure_home():
+                    return False
+                detour_available = False
+                result = self._try_collection_route(confirm_quick_switch_page, accept_square)
+                if result:
+                    return result
+                if not self._wait_for_cartridge_pvp(pvp, pending, ensure_home):
+                    return False
+                home_ready = True
+                continue
+            if self._cartridge_entry_blocked(special_pages):
+                return False
+            if special_pages is CartridgeSpecialPageResult.REPEAT_RESULT_SEEN:
+                if not ensure_home():
+                    return False
+                home_ready = True
+                continue
             if special_pages is CartridgeSpecialPageResult.HANDLED:
                 self.info_set("当前阶段", "入场恢复后重试快速切换按钮")
                 quick_switch_opened = click_quick_switch()
-            elif not recent_cartridge_is_pvp:
-                quick_switch_opened = self._retry_recent_cartridge_entry(
-                    ensure_home=ensure_home,
-                    click_quick_switch=click_quick_switch,
-                    **entry_options,
-                )
+                break
+            if recent_cartridge_is_pvp:
+                break
         if not quick_switch_opened:
             self._save_flow_diagnostic("cartridge_quick_switch_failed")
             return False
@@ -1619,32 +2049,51 @@ class BaseBD2Task(BaseTask):
             self._save_flow_diagnostic("cartridge_quick_switch_page_failed")
         return confirmed
 
-    def _retry_recent_cartridge_entry(
-        self,
-        ensure_home: Callable[[], bool],
-        click_quick_switch: Callable[[], bool],
-        *,
-        entry_ready: Callable[[], bool] | None = None,
-    ) -> bool:
-        """Re-click the recent cartridge once after a lost confirmed-home click.
+    def _try_collection_route(self, confirm_page, accept_square):
+        from src.tasks.cartridge_collection import CollectionRoute, CollectionRouteUnconfirmed
 
-        The first click can be dropped game-side without opening the panel
-        (BUG-20260829-07: three identical clicks timed out for 10s each, the
-        same click worked right after an app restart). Guarded by a fresh home
-        confirmation so the entry point is never pressed over an open panel.
-        """
-        self.info_set("当前阶段", "重试点击最近卡带")
-        if not ensure_home():
+        route = CollectionRoute(self)
+        try:
+            if route.enter_square():
+                if accept_square:
+                    return CartridgeSpecialPageResult.SQUARE_REACHED
+                for _ in range(2):
+                    if not route.click_switch():
+                        break
+                    if confirm_page():
+                        return True
+            if route.exit_home():
+                return False
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            self._save_flow_diagnostic("collection_route_unconfirmed")
+            raise CollectionRouteUnconfirmed(f"珍藏集绕行中断，请检查当前画面：{exc}") from exc
+        self._save_flow_diagnostic("collection_route_unconfirmed")
+        raise CollectionRouteUnconfirmed("珍藏集绕行后未能确认主页，请检查当前画面。")
+
+    def _wait_for_cartridge_pvp(self, pvp, pending, ensure_home):
+        def progress(message):
+            self.info_set("当前阶段", message)
+            self.info_set("状态", message)
+
+        progress("等待后台 PVP 完成并领取战报")
+        if pending and pvp.wait_background_pvp(on_progress=progress):
+            return ensure_home()
+        if ensure_home():
+            self.info_set("卡带跳过原因", "后台 PVP 尚未确认完成")
+        self._cartridge_entry_blocked(CartridgeSpecialPageResult.BLOCKED_BG_RUNNING)
+        return False
+
+    def _cartridge_entry_blocked(self, result) -> bool:
+        if result in (CartridgeSpecialPageResult.STOP_DIALOG_CANCELLED,
+                      CartridgeSpecialPageResult.BLOCKED_BG_RUNNING):
+            self.log_warning("后台 PVP 仍在进行，无法通过返回战场切换卡带；请等待战斗完成。",
+                             notify=True)
+        elif result is not CartridgeSpecialPageResult.BLOCKED:
             return False
-        self._sleep_after_recognition()
-        self.info_set("当前阶段", "点击最近卡带")
-        self._click_recent_cartridge_entry()
-        if self._handle_recent_cartridge_special_pages(
-            allow_pvp_pages=False,
-            **({"entry_ready": entry_ready} if entry_ready is not None else {}),
-        ) is CartridgeSpecialPageResult.BLOCKED:
-            return False
-        return click_quick_switch()
+        self._save_flow_diagnostic("cartridge_quick_switch_failed")
+        return True
 
     def _save_flow_diagnostic(self, name: str) -> None:
         """Keep the current game frame with this run before any recovery action."""
@@ -1658,18 +2107,30 @@ class BaseBD2Task(BaseTask):
             self.log_warning(f"诊断截图保存失败：{exc}")
 
     def _recent_cartridge_is_pvp(self) -> bool:
+        return self._recent_cartridge_state().recent_pvp
+
+    def _recent_cartridge_state(self):
         """Detect whether clicking the recent cartridge may open a PVP page."""
         frame = self.capture_frame()
+        if not self._frame_confirms_home(frame, "最近卡带主页复核"):
+            raise RuntimeError("最近卡带入口未确认干净主页，停止切换。")
         result = self._match_recent_pvp_cartridge(frame)
+        boxes = []
+        vision = self._quick_vision()
+        for roi in ((.70, .82, .99, .99), BACKGROUND_INDICATOR_ROI):
+            boxes.extend(vision.ocr_boxes(frame, "主页后台战斗", relative_roi=roi, ocr_scale=2))
+        h, w = frame.shape[:2]
+        state = recent_cartridge_state(boxes, w, h, result.passed)
         verdict = "PVP" if result.passed else "非 PVP"
         self.info_set(
             "最近卡带 PVP 模板",
             (
-                f"{verdict} m={result.score:.3f} p={result.pixel_score:.3f} "
+                f"{verdict} OCR={state.ocr_hit} 后台={state.bg_running} 完成={state.bg_completed} "
+                f"m={result.score:.3f} p={result.pixel_score:.3f} "
                 f"z={result.zncc_score:.3f} box={result.position}+{result.size}"
             ),
         )
-        return result.passed
+        return state
 
     def _match_recent_pvp_cartridge(
         self,
@@ -1686,11 +2147,14 @@ class BaseBD2Task(BaseTask):
         scaled_template = resize_template(template, scale)
         scaled_mask = resize_mask(mask, scale)
         height, width = scaled_template.shape[:2]
+        offset_x, offset_y = round(.70 * frame_width), round(.82 * frame_height)
+        frame_gray = frame_gray[offset_y:round(.99 * frame_height),
+                                offset_x:round(.99 * frame_width)]
         if (
             height < 5
             or width < 5
-            or height > frame_height
-            or width > frame_width
+            or height > frame_gray.shape[0]
+            or width > frame_gray.shape[1]
         ):
             return RecentPvpCartridgeMatch(size=(width, height))
 
@@ -1717,7 +2181,7 @@ class BaseBD2Task(BaseTask):
                 score=candidate.score,
                 pixel_score=candidate.pixel_score,
                 zncc_score=candidate.zncc_score,
-                position=candidate.location,
+                position=(candidate.location[0] + offset_x, candidate.location[1] + offset_y),
                 size=(width, height),
             )
 
@@ -1728,7 +2192,7 @@ class BaseBD2Task(BaseTask):
             score=float(score),
             pixel_score=pixel_similarity(region, scaled_template, scaled_mask),
             zncc_score=masked_zncc(region, scaled_template, scaled_mask),
-            position=(int(x), int(y)),
+            position=(int(x) + offset_x, int(y) + offset_y),
             size=(width, height),
         )
 
@@ -1772,9 +2236,35 @@ class BaseBD2Task(BaseTask):
         reward = _PendingOverlay()
         rank = _PendingOverlay()
         field_ready = False
+        stop_pending = False
+        stop_clicks = stop_clear_frames = 0
 
         while True:
             boxes = self._recent_cartridge_ocr_boxes()
+            stop_state, cancel = stop_auto_battle_cancel_point(boxes, self.width, self.height)
+            if stop_state != "absent" or stop_pending:
+                if not stop_pending:
+                    stop_pending = True
+                    end_at = max(end_at, monotonic() + max(0.0, float(timeout)))
+                if stop_state == "ready" and stop_clicks < 2:
+                    self.operate_click(*cancel, name="取消停止后台战斗", after_sleep=.5,
+                                       require_fresh_target=True)
+                    stop_clicks += 1
+                if stop_state == "absent" and self._frame_confirms_home(
+                    self.capture_frame(), "取消停止框后主页复核",
+                ):
+                    stop_clear_frames += 1
+                    if stop_clear_frames >= OVERLAY_CLEAR_FRAMES:
+                        return CartridgeSpecialPageResult.STOP_DIALOG_CANCELLED
+                else:
+                    stop_clear_frames = 0
+                if monotonic() >= end_at:
+                    return CartridgeSpecialPageResult.BLOCKED_BG_RUNNING
+                self.sleep(max(0.0, float(interval)))
+                continue
+            text = normalize_ocr_text(" ".join(str(box.name) for box in boxes))
+            if home_popup_kind(text) == "反复战斗结果":
+                return CartridgeSpecialPageResult.REPEAT_RESULT_SEEN
             reads_after_action += 1
             text, action_name, target_box = self._observe_cartridge_overlays(
                 boxes, reward, rank, handled,
@@ -1841,6 +2331,8 @@ class BaseBD2Task(BaseTask):
             if getattr(box, "name", "")
         )
         normalized = normalize_ocr_text(text)
+        if any(word in normalized for word in ("停止自动战斗", "是否要停止", "自动战斗进度")):
+            return text, "", None
         if (
             FIEND_HUNT_REWARD_TITLE in normalized
             and FIEND_HUNT_REWARD_DISMISS_TEXT in normalized
@@ -1863,10 +2355,17 @@ class BaseBD2Task(BaseTask):
             and "点击画面即可返回" in normalized
         ):
             return text, "赛季奖励", cls._find_ocr_box(boxes, "点击画面即可返回")
-        if "恭喜晋级" in normalized and "确认" in normalized:
-            return text, "恭喜晋级", cls._find_ocr_box(boxes, "确认")
-        if "段位下滑" in normalized and "确认" in normalized:
-            return text, "段位下滑", cls._find_ocr_box(boxes, "确认")
+        for title in RANK_OVERLAY_TITLES:
+            titles = [b for b in boxes
+                      if normalize_ocr_text(getattr(b, "name", "")).rstrip("。.!！") == title]
+            confirms = [b for b in boxes if normalize_ocr_text(getattr(b, "name", "")) == "确认"]
+            if len(titles) == 1 and len(confirms) == 1:
+                title_point = cls._ocr_box_center(titles[0])
+                confirm_point = cls._ocr_box_center(confirms[0])
+                if (title_point and confirm_point and confirm_point[1] > title_point[1]
+                        and abs(confirm_point[0] - title_point[0]) <= max(
+                            getattr(titles[0], "width", 0), getattr(confirms[0], "width", 0))):
+                    return text, title, confirms[0]
         return text, "", None
 
     def _pvp_special_page_ocr_boxes(
@@ -1982,6 +2481,8 @@ class BaseBD2Task(BaseTask):
         text = " ".join(str(getattr(box, "name", "")) for box in boxes)
         normalized = normalize_ocr_text(text)
         action_name, target_box = "", None
+        if any(word in normalized for word in ("停止自动战斗", "是否要停止", "自动战斗进度")):
+            return text, action_name, target_box
         for title, dismiss_text in (
             (FIEND_HUNT_REWARD_TITLE, FIEND_HUNT_REWARD_DISMISS_TEXT),
             (GOLDEN_ARENA_REWARD_TITLE, GOLDEN_ARENA_REWARD_DISMISS_TEXT),
@@ -1999,11 +2500,13 @@ class BaseBD2Task(BaseTask):
         if reward.title is not None:
             # A covering reward page interrupts the rank overlay's clear-frame sequence.
             rank.clear_frames = 0
-        if allow_pvp_pages and reward.title is None:
+        if reward.title is None:
             text, action_name, target_box = self._pvp_special_page_action(
-                boxes, allow_season_reward=allow_season_reward,
+                boxes, allow_season_reward=allow_season_reward and allow_pvp_pages,
             )
-            rank_title = next((title for title in RANK_OVERLAY_TITLES if title in normalized), None)
+            rank_title = next((title for title in RANK_OVERLAY_TITLES
+                               if any(normalize_ocr_text(b.name).rstrip("。.!！") == title
+                                      for b in boxes)), None)
             closed = rank.observe(rank_title, is_readable=bool(normalized))
             if closed:
                 handled.add(closed)
