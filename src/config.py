@@ -26,6 +26,7 @@ from src.compat.starter_launch import (
 )
 from src.compat.update_card_ui import STARTUP_UPDATE_CHECK
 from src.compat.windows_graphics import WGC_MIN_CAPTURE_SIZE, enable_windows_10_wgc
+from src.compat.windows_hwnd import enable_signed_hwnd_compat
 from src.game_path import CLIENT_GAME_IDS, calculate_pc_exe_path, default_launch_client
 from src.interaction.BD2Interaction import BD2Interaction
 from src.process_feature import process_feature
@@ -34,7 +35,7 @@ from src.ui.task_icons import DAILY_COLOR, FAILURE_PROMPT_OPTION, GROUPS
 
 # This marker is replaced with the Git tag when PyAppify creates the update
 # repository.  Source checkouts always read the project version from pyproject.
-version = "v3.0.0"
+version = "v3.0.1"
 
 
 def runtime_version(project_file: Path | None = None) -> str:
@@ -50,6 +51,7 @@ def runtime_version(project_file: Path | None = None) -> str:
 enable_executor_cleanup()
 enable_child_session_delivery_guard()
 disable_framework_shortcuts()
+enable_signed_hwnd_compat()
 enable_windows_10_wgc()
 enable_starter_launch_uri()
 enable_starter_launch_guard()
@@ -203,8 +205,6 @@ config = {
     "about": """
         <p>本软件免费开源，供个人学习 Python、计算机视觉和界面自动化使用。</p>
         <p>使用前请了解游戏服务条款及账号风险，自行决定是否启用自动化。</p>
-        <p>本软件使用 MiSans 字体。MiSans © 小米科技有限责任公司。
-        字体许可协议随附于 assets/fonts/LICENSE.txt。</p>
     """,
     "log_file": "logs/ok-bd2.log",
     "error_log_file": "logs/ok-bd2_error.log",

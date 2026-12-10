@@ -25,7 +25,7 @@ REFERENCE_HEIGHT = 1080
 SETTLEMENT_ENTRY_REFERENCE_POINT = (165, 260)
 BACK_POINT = (0.09, 0.046)
 TITLE_ROI = (0.07, 0.005, 0.26, 0.065)
-TOP_BAR_ROI = (0.60, 0.005, 0.99, 0.065)
+TOP_BAR_ROI = (0.45, 0.018, 0.90, 0.072)
 ROW_LABEL_ROI = (0.09, 0.09, 0.38, 0.90)
 
 ROW_HUNT = "狩猎场"
@@ -66,6 +66,7 @@ STONE_STOCK_ROI = (0.881, 0.068, 0.95, 0.272)
 STONE_STOCK_FIRST_Y = 0.093
 STONE_STOCK_ROW_GAP = 0.039
 STONE_STOCK_Y_TOLERANCE = 0.014
+STONE_STOCK_MIN_PIXEL_VALUE = 110
 STONE_MAX_AMOUNT = 2_000_000
 
 REWARD_KEYWORDS = ("REWARD", "点击画面即可返回", "获得")
@@ -86,6 +87,11 @@ def parse_amount(text) -> int | None:
     if not match:
         return None
     return int(match.group(1).replace(",", ""))
+
+
+def clean_sublabel(text: str) -> str:
+    """Compare stage names independently of OCR punctuation and list numbering."""
+    return re.sub(r"^\d+", "", "".join(char for char in text if char.isalnum()))
 
 
 def parse_balance_pair(text) -> tuple[int, int] | None:
@@ -164,6 +170,23 @@ def stone_target(strategy: str, stock) -> str | None:
     if strategy in STONE_ORDER:
         return strategy
     return None
+
+
+def mask_dim_stone_stock_backdrop(image):
+    """Zero out dimmed modal-backdrop pixels before OCRing bright HUD numbers.
+
+    圣石库存胶囊位于弹窗暗色遮罩之上，数字为亮白色（峰值约 255）；
+    右侧可能透出被压暗的背景双倍角标（如 +100%，峰值约 60）。在 4K 原图
+    不缩放时 OCR 会把背景角标误读成多余数字，触发同槽位重复拒收。
+    """
+    if image is None or getattr(image, "size", 0) == 0:
+        return image
+    masked = image.copy()
+    if masked.ndim == 2:
+        masked[masked < STONE_STOCK_MIN_PIXEL_VALUE] = 0
+    else:
+        masked[masked[:, :, :3].max(axis=2) < STONE_STOCK_MIN_PIXEL_VALUE] = 0
+    return masked
 
 
 def parse_stone_stock(boxes, width: int, height: int):
@@ -367,24 +390,63 @@ class SettlementScreen:
         bounds = (0.09, row[1] + 0.020, 0.30, row[1] + 0.060)
         return " ".join(text for text, _, _ in self.labels_in(bounds))
 
-    def balances(self):
+    def row_card_cost(self, name: str) -> int | None:
+        row = self.row(name)
+        if not row:
+            return None
+        y = row[1]
+        # OCR can attach a glyph from the resource icon (e.g. "à6") to the price.
+        amounts = {int(match[1].replace(",", ""))
+                   for text, _, _ in self.labels_in((.895, y - .020, .948, y + .035))
+                   if (match := re.fullmatch(r"[^\d+%\-]{0,2}([0-9][0-9,]*)", text))
+                   and int(match[1].replace(",", "")) > 0}
+        return amounts.pop() if len(amounts) == 1 else None
+
+    def resource_balances(self):
         if top_banner_present(self.frame) or self.modal_page:
             return None
-        values = []
-        for left, right, cap in ((0.717, 0.795, 180), (0.797, 0.867, 60)):
-            pairs = [
-                parse_balance_pair(text)
-                for text, _, _ in self.labels_in((left, 0.022, right, 0.065))
-                if "/" in text
-            ]
-            if len(pairs) != 1 or pairs[0] is None or pairs[0][1] != cap:
-                return None
-            values.append(pairs[0][0])
-        return tuple(values)
+        left, top, right, bottom = TOP_BAR_ROI
+        labels = []
+        for box in self.boxes:
+            x = (box.x + box.width / 2) / self.width
+            y = (box.y + box.height / 2) / self.height
+            if left < x < right and top < y < bottom:
+                text = re.sub(r"\s*/\s*", "/", box.name.replace("／", "/"))
+                labels.append((text, x, y))
+        labels.sort(key=lambda label: label[1])
+        pairs = {180: [], 60: []}
+        base = []
+        for text, x, _ in labels:
+            for match in re.finditer(r"([0-9][0-9,.]*)/(180|60)(?![0-9])", text):
+                pairs[int(match[2])].append((int(re.sub(r"[,.]", "", match[1])), x))
+                # OCR may merge the medicine count with the rice capsule.
+                if match[2] == "180" and match.start():
+                    number = parse_amount(text[:match.start()].replace(".", ","))
+                    if number is not None:
+                        base.append(number)
+        if any(len(values) != 1 for values in pairs.values()):
+            return None
+        rice, torch = pairs[180][0], pairs[60][0]
+        if rice[1] > torch[1]:
+            return None
+        for text, x, _ in labels:
+            if x < rice[1] and "/" not in text and ":" not in text:
+                number = parse_amount(text.replace(".", ","))
+                if number is not None:
+                    base.append(number)
+        result = {"rice": rice[0], "torch": torch[0]}
+        if len(base) == 1:
+            result["base"] = base[0]
+        return result
+
+    def balances(self):
+        values = self.resource_balances()
+        return (values["rice"], values["torch"]) if values is not None else None
 
     def torch_balance(self):
-        match, _ = self.find(r"(\d+)/60", (0.797, 0.022, 0.867, 0.065))
-        return int(match[1]) if match else None
+        pairs = [pair[0] for text, _, _ in self.labels_in(TOP_BAR_ROI)
+                 if (pair := parse_balance_pair(text)) is not None and pair[1] == 60]
+        return pairs[0] if len(pairs) == 1 else None
 
     @property
     def modal_name(self):
@@ -434,7 +496,8 @@ class SettlementScreen:
         return np.median(region(self.frame, x + 0.02, y - 0.008, x + 0.035, y + 0.008)) > 140
 
     def choices(self):
-        pattern = r"\d+[.、．].+" if self.modal_name == ROW_HUNT else "|".join(STONE_CAVES.values())
+        pattern = (r"\d+[.、．,，·]?.+" if self.modal_name == ROW_HUNT
+                   else "|".join(STONE_CAVES.values()))
         return [
             (text, (x, y))
             for text, x, y in self.labels_in((0.32, 0.35, 0.425, 0.71))

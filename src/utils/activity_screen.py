@@ -11,8 +11,10 @@ ACTIVITY_DAILY_NAME = "每日活动"
 ACTIVITY_DAILY_OWNER = "ActivityDailyTask"
 MODES = ("挑战战斗", "普通战斗")
 QUICK_ONLY = ("挑战战斗", 15)
+STAGES = (15, 10, 5)
 ACTIVITY_DESCRIPTION = (
-    "使用免费活动AP速战挑战15。开启自动推关后，依次推进普通和挑战各15关。"
+    "使用免费活动AP速战15关；未开启自动推关时，"
+    "按挑战、普通的15、10、5关依次寻找可速战关卡。"
 )
 QUICK_BATTLE_STEP = "活动快速战斗"
 ADVANCE_STEP = "活动普通推关"
@@ -24,6 +26,9 @@ FREE_AP_SWITCH = (0.650, 0.351)
 MENU_BACK_POINT = (0.090, 0.046)
 BATTLE_BACK_POINT = (0.087, 0.045)
 RESULT_FOOTER = (0.38, 0.85, 0.62, 0.98)
+DEFEAT_TITLE = (0.35, 0.36, 0.65, 0.58)
+DEFEAT_BACK = (0.36, 0.87, 0.53, 0.97)
+DEFEAT_RETRY = (0.48, 0.87, 0.65, 0.97)
 
 
 class ActivityScreen:
@@ -61,7 +66,8 @@ class ActivityScreen:
 
     @cached_property
     def loading(self):
-        if self.menu or self.stage_page or self.dialog or self.repeat_stage or self.result[0]:
+        if (self.menu or self.stage_page or self.dialog or self.repeat_stage
+                or self.result[0] or self.advance_defeat):
             return False
         if any(any(word in text for word in ("touch", "登录", "登入", "点击开始", "标题"))
                for text, _ in self.labels):
@@ -238,13 +244,17 @@ class ActivityScreen:
         return None
 
     @cached_property
-    def cleared_non_milestone(self):
-        if not self.stage_page or self.stage_page[1] % 5 == 0:
+    def cleared_stage(self):
+        if not self.stage_page:
             return False
         _, battle = self.find(r"战斗[^\d]{0,3}1", (.53, .87, .91, .96))
         return bool(battle and self.brightness(battle[0], battle[1] - .013) > 150
                     and not any(text in ("自动战斗", "off", "on") for text, (x, y) in self.labels
                                 if x > .83 and y > .86))
+
+    @cached_property
+    def cleared_non_milestone(self):
+        return bool(self.stage_page and self.stage_page[1] % 5 != 0 and self.cleared_stage)
 
     @cached_property
     def repeat_target(self):
@@ -316,6 +326,24 @@ class ActivityScreen:
                 and .07 <= companion[0] - back[0] <= .12
                 and abs(back[1] - companion[1]) < .02):
             return (stage[1], int(stage[2])), back
+        return None
+
+    @cached_property
+    def advance_defeat(self):
+        if self.advancing or self.advance_result:
+            return None
+        left, top, right, bottom = DEFEAT_TITLE
+        titles = [point for text, point in self.labels
+                  if left < point[0] < right and top < point[1] < bottom
+                  and (re.sub(r"^[^a-z0-9]+|[^a-z0-9]+$", "", text) == "defeat"
+                       or re.fullmatch(r"战败|战斗失败|未能通关", text))]
+        _, back = self.find("返回", DEFEAT_BACK)
+        _, retry = self.find("重新挑战", DEFEAT_RETRY)
+        if (len(titles) == 1 and back and retry
+                and .06 <= retry[0] - back[0] <= .15
+                and abs(back[1] - retry[1]) < .02
+                and self.brightness(back[0], back[1] - .012) >= 160):
+            return back
         return None
 
     @cached_property

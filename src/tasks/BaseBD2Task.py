@@ -1439,23 +1439,17 @@ class BaseBD2Task(BaseTask):
         origin = self._input_target_context()
         if origin[1] is None or origin[1][1] is None:
             raise InputTargetChanged("游戏窗口不可用，本次操作尚未发送")
-        read_frame = getattr(self.executor, "nullable_frame", None)
-        reference = read_frame() if read_frame is not None else None
-        if reference is None:
-            reference = getattr(self.executor, "_last_frame", None)
         interrupted = False
 
         def guarded_action():
             current = self._input_target_context()
             if current[1] is None or current[1][1] is None:
                 raise InputTargetChanged("游戏窗口不可用，本次操作尚未发送")
+            if current[1] != origin[1]:
+                raise InputTargetChanged("游戏窗口尺寸或状态已变化，本次操作尚未发送")
             if interrupted or current[0] != origin[0]:
-                if current[1] != origin[1]:
-                    raise InputTargetChanged("等待期间游戏窗口已变化，本次操作尚未发送")
                 if revalidate is not None:
                     revalidate()
-                elif reference is None or not np.array_equal(reference, self.capture_frame()):
-                    raise InputTargetChanged("等待期间游戏画面已变化，本次操作尚未发送")
                 if self._input_target_context()[1] != origin[1]:
                     raise InputTargetChanged("重新核对时游戏窗口已变化，本次操作尚未发送")
                 if on_retry is not None:
@@ -1508,6 +1502,7 @@ class BaseBD2Task(BaseTask):
             and interaction.background_click_enabled()
         )
         expected_context = getattr(self, "_frame_input_context", self._input_target_context())
+        relocating = UnsentInputRetry.active()
 
         def reread_target():
             nonlocal x, y
@@ -1520,6 +1515,9 @@ class BaseBD2Task(BaseTask):
             nonlocal expected_context
             if retry_guard is not None and not retry_guard():
                 raise InputTargetChanged("等待期间提交条件已变化，本次点击尚未发送")
+            if (require_fresh_target and retry_target is None
+                    and (relocating or retry_guard is None)):
+                raise InputTargetChanged("输入已恢复，需重新识别点击目标，本次点击尚未发送")
             expected_context = self._input_target_context()
 
         def send():
@@ -1527,8 +1525,14 @@ class BaseBD2Task(BaseTask):
                 current_context = self._input_target_context()
                 self.info_set("输入投递", f"准备={expected_context}；当前={current_context}")
                 if expected_context != current_context:
-                    self.info_set("输入状态", "输入等待或窗口变化，取消旧目标并重新识别")
-                    raise InputTargetChanged("目标准备后输入环境变化，本次点击尚未发送")
+                    if expected_context[1] != current_context[1]:
+                        raise InputTargetChanged("游戏窗口尺寸或状态已变化，本次点击尚未发送")
+                    if relocating:
+                        self.info_set("输入状态", "输入已恢复，重新识别点击目标")
+                        raise InputTargetChanged("目标准备后输入环境变化，本次点击尚未发送")
+                    if retry_target is not None:
+                        reread_target()
+                    refresh_context()
             return self.click(
                 x,
                 y,
@@ -1626,6 +1630,8 @@ class BaseBD2Task(BaseTask):
             capture = getattr(interaction, "capture", None)
 
             def to_screen(point: tuple[int, int]) -> tuple[int, int]:
+                if isinstance(interaction, BD2Interaction):
+                    return interaction.client_to_screen(*point)
                 if capture is not None and hasattr(capture, "get_abs_cords"):
                     return capture.get_abs_cords(point[0], point[1])
                 return point
@@ -1700,15 +1706,14 @@ class BaseBD2Task(BaseTask):
             elif hasattr(interaction, "try_activate"):
                 interaction.try_activate()
             capture = getattr(interaction, "capture", None)
-            if not background and capture is not None and hasattr(capture, "get_abs_cords"):
-                point = capture.get_abs_cords(x, y)
-                if isinstance(interaction, BD2Interaction):
-                    interaction.require_pointer_idle()
-                    foreground = win32gui.GetForegroundWindow()
-                    interaction.place_cursor(point)
-                    interaction.require_pointer_idle(point, foreground)
-                else:
-                    win32api.SetCursorPos(point)
+            if not background and isinstance(interaction, BD2Interaction):
+                point = interaction.client_to_screen(x, y)
+                interaction.require_pointer_idle()
+                foreground = win32gui.GetForegroundWindow()
+                interaction.place_cursor(point)
+                interaction.require_pointer_idle(point, foreground)
+            elif not background and capture is not None and hasattr(capture, "get_abs_cords"):
+                win32api.SetCursorPos(capture.get_abs_cords(x, y))
             for index in range(wheel_count):
                 interaction.scroll(x, y, int(scroll_amount))
                 if index + 1 < wheel_count:

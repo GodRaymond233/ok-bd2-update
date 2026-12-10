@@ -1,34 +1,87 @@
 """Read each footer amount between its currency icon and the next icon."""
 
+from functools import lru_cache
+from pathlib import Path
+
 import cv2
 import numpy as np
 
-from src.tasks.daily_settlement_vision import ROW_STONE, parse_amount
+from src.tasks.daily_settlement_vision import parse_amount
+from src.utils.top_banner import top_banner_present
+
+WORK_WIDTH, WORK_HEIGHT = 1440, 812
+CURRENCIES = ("base", "rice", "torch")
+TEMPLATE_DIR = (Path(__file__).resolve().parents[2] / "recognition-assets"
+                / "template-assets" / "daily_settlement")
 
 
-def _icon_score(frame, candidate, cx, cy):
-    reference = frame[cy - 5 : cy + 6, cx - 5 : cx + 6]
-    if reference.shape[:2] != (11, 11) or np.ptp(reference) < 32:
-        return 0.0
-    return max(
-        float(cv2.matchTemplate(candidate, cv2.resize(reference, (size, size)),
-                                cv2.TM_CCOEFF_NORMED).max())
-        for size in (7, 9, 11)
-    )
+@lru_cache(maxsize=1)
+def _templates():
+    images = {}
+    for key in CURRENCIES:
+        try:
+            image = cv2.imdecode(
+                np.fromfile(TEMPLATE_DIR / f"footer-{key}.png", dtype=np.uint8),
+                cv2.IMREAD_COLOR,
+            )
+        except (OSError, cv2.error):
+            return None
+        if image is None or image.shape != (19, 17, 3):
+            return None
+        images[key] = image
+    return images
+
+
+def _button_right(frame, label_left, label_right, y):
+    # Find the capsule in the current frame; its width changes with cost digits.
+    top, bottom = max(0, y - 20), min(WORK_HEIGHT, y + 22)
+    start, end = max(0, label_left - 60), round(.98 * WORK_WIDTH)
+    white = (frame[top:bottom, start:end].min(axis=2) > 140).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(white, 8)
+    candidates = [start + x + w for x, by, w, h, area in stats[1:]
+                  if start + x <= label_left < label_right < start + x + w
+                  and by <= y - top < by + h and h >= 25 and area >= w * h * .5
+                  and x + w < end - start]
+    if len(candidates) != 1:
+        return None
+    right = int(candidates[0])
+    # A fully visible rounded capsule recedes above and below the center line.
+    # A straight cut through its cost text cannot establish a complete price.
+    if all(frame[row, right - 3].min() > 140 for row in (y - 18, y + 18)):
+        return None
+    return right
 
 
 def footer_costs(view, recognize):
-    if not view.settlement_page or view.button_enabled is not True:
+    if (not view.settlement_page or view.button_enabled is not True or view.paid
+            or top_banner_present(view.frame)):
         return None
     box = view.button_box
+    if box is None or box.width / view.width > .07:
+        return None
     # Work at the recording's scale so glyph widths and matching windows are comparable.
-    frame = cv2.resize(view.frame[:, :, :3], (1440, 812), interpolation=cv2.INTER_AREA)
-    left = round((box.x + box.width) * 1440 / view.width) + 2
-    y = round(view.button[1] * 812)
-    strip = frame[y - 12 : y + 14, left:1346]
+    frame = cv2.resize(view.frame[:, :, :3], (WORK_WIDTH, WORK_HEIGHT),
+                       interpolation=cv2.INTER_AREA)
+    templates = _templates()
+    if templates is None:
+        return None
+    left = round((box.x + box.width) * WORK_WIDTH / view.width) + 2
+    label_left = round(box.x * WORK_WIDTH / view.width)
+    y = round(view.button[1] * WORK_HEIGHT)
+    if not (20 <= y < WORK_HEIGHT - 22):
+        return None
+    right = _button_right(frame, label_left, left, y)
+    if right is None or right - 6 <= left:
+        return None
+    strip = frame[y - 12:y + 14, left:right - 6]
     if strip.size == 0:
         return None
     bg = np.median(strip, axis=(0, 1))
+    label = frame[y - 12:y + 14, label_left:left]
+    label_ink = label[np.abs(label.astype(float) - bg).max(axis=2) > 32]
+    if label_ink.size and (label_ink.max() > 232
+                           or np.ptp(label_ink.astype(int), axis=1).max() > 45):
+        return None
     ink = np.abs(strip.astype(float) - bg).max(axis=2) > 32
     cols = np.flatnonzero(ink.any(axis=0))
     if not len(cols):
@@ -41,37 +94,15 @@ def footer_costs(view, recognize):
         # white highlight or a colored core, even when OCR joins adjacent prices.
         if pixels.max() > 232 or np.ptp(pixels.astype(int), axis=1).max() > 45:
             mid = left + round(float(run.mean()))
-            candidate = frame[y - 10 : y + 12, mid - 11 : mid + 12]
-            hsv = cv2.cvtColor(candidate, cv2.COLOR_BGR2HSV)
-            colored = hsv[:, :, 1] >= 55
-            hue = hsv[:, :, 0]
-            if (colored & (hue < 35)).sum() >= 5:
-                key = "torch"
-                row = view.row(ROW_STONE)
-                if not row:
-                    return None
-                row_y = round((row[1] + 0.01) * 812)
-                row_x = round(0.897 * 1440)
-                tile = frame[row_y - 8 : row_y + 9, row_x : round(0.927 * 1440)]
-                tint = cv2.cvtColor(tile, cv2.COLOR_BGR2HSV)
-                yy, xx = np.where(
-                    (tint[:, :, 0] < 35) & (tint[:, :, 1] > 90) & (tint[:, :, 2] > 110)
-                )
-                if len(xx) < 5:
-                    return None
-                cx, cy = row_x + round(xx.mean()), row_y - 8 + round(yy.mean())
-                score = _icon_score(frame, candidate, cx, cy)
-            else:
-                # The dispatch material has a turquoise center. The rice bowl has a blue rim.
-                turquoise = ((hue >= 55) & (hue <= 100) & (hsv[:, :, 1] >= 65)
-                             & (hsv[:, :, 2] >= 90)).sum()
-                if 0 < turquoise < 4:
-                    return None
-                key = "base" if turquoise >= 4 else "rice"
-                cy = round(0.0456 * 812)
-                cx = round((0.6472 if key == "base" else 0.7236) * 1440)
-                score = _icon_score(frame, candidate, cx, cy)
-            if score < 0.58:
+            tile = frame[y - 12:y + 14, mid - 12:mid + 13]
+            matches = [float(cv2.matchTemplate(tile, templates[currency],
+                                              cv2.TM_CCOEFF_NORMED).max())
+                       for currency in CURRENCIES]
+            index = int(np.argmax(matches))
+            key = CURRENCIES[index]
+            if (matches[index] < .80
+                    or matches[index] - max(s for i, s in enumerate(matches) if i != index) < .12
+                    or any(existing == key for existing, _ in groups)):
                 return None
             groups.append((key, []))
         elif not groups:

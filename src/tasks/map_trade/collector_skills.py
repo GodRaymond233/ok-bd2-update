@@ -14,6 +14,9 @@ import numpy as np
 from src.interaction.BD2Interaction import InputTargetChanged, UnsentInputRetry, retry_unsent_step
 from src.tasks.map_trade.action_icons import (
     ABSORB_ICON,
+    ACTION_ICON_EVIDENCE_MIN_MARGIN,
+    LIMITED_ACTION_EVIDENCE_MIN_EDGE,
+    LIMITED_ACTION_USED_MAX_CONTRAST,
     SEARCH_ICON,
     SUBDUE_ICON,
     SUMMON_ICON,
@@ -25,6 +28,8 @@ from src.tasks.map_trade.collector_constants import (
     ABSORB_ACTION,
     ABSORB_COUNTDOWN_REREAD_SECONDS,
     ABSORB_SEARCH_MARGIN_SECONDS,
+    ACTION_BACKGROUND_RECHECK_INTERVAL,
+    ACTION_BACKGROUND_RECHECK_SAMPLES,
     ACTION_FAILURE_FEEDBACK,
     ACTION_FEEDBACK_CHARACTER_RATIO,
     ACTION_FEEDBACK_RELATIVE_ROI,
@@ -54,6 +59,9 @@ from src.tasks.map_trade.collector_constants import (
     SUMMON_BANNER_GRACE_SECONDS,
     SUMMON_TO_SUPPRESS_MIN_SECONDS,
     SUPPRESS_ACTION,
+    USED_BACKGROUND_INTERFERENCE_MIN_GRADIENT,
+    USED_BACKGROUND_INTERFERENCE_MIN_PIXEL,
+    USED_BACKGROUND_INTERFERENCE_MIN_ZNCC,
     CountWindowObservation,
     SearchCountdownSession,
     SkillAction,
@@ -72,21 +80,27 @@ class SkillExecutionMixin:
     def _capture_skill_field(self):
         captured = self.vision.capture()
         frame = self.navigator.wait_for_collection_field(captured)
-        recovered = frame is not captured
+        battle_recovered = bool(getattr(self.navigator, "_last_field_battle_recovered", False))
+        self.navigator._last_field_battle_recovered = False
+        recovered = frame is not captured or battle_recovered
         if recovered:
             self._skill_field_generation += 1
             self._forget_skill_evidence()
+            if getattr(self, "_in_retreat_suppression", False):
+                return frame, recovered
             if self._collection_target is not None:
                 card, target = self._collection_target
-                if self.navigator.current_collection_target(card) != target.key:
+                if (not battle_recovered
+                        and self.navigator.current_collection_target(card) != target.key):
                     raise RuntimeError("遭遇战恢复后目标地图未确认，停止采集技能操作")
-                captured = self.vision.capture()
+                captured = frame if battle_recovered else self.vision.capture()
                 if (
                     self._recovery_suppression_enabled
                     and target.role is not CollectionMapRole.MAIN_AREA
                 ):
                     self._suppress_after_retreat(
                         captured, card_id=card.card_id, map_role=target.role,
+                        battle_recovered=battle_recovered,
                     )
                     captured = self.vision.capture()
                 frame = self.navigator.wait_for_collection_field(captured)
@@ -94,8 +108,19 @@ class SkillExecutionMixin:
                     raise RuntimeError("地图复核后场景再次变化，停止采集技能操作")
         return frame, recovered
 
-    def _suppress_after_retreat(self, frame, *, card_id, map_role):
-        """Select group one after map confirmation, then verify an urgent cast locally."""
+    def _suppress_after_retreat(self, frame, *, card_id, map_role, battle_recovered=False):
+        """Keep encounter recovery inside one suppression verification loop."""
+        if getattr(self, "_in_retreat_suppression", False):
+            return
+        self._in_retreat_suppression = True
+        try:
+            self._suppress_on_recovered_field(
+                frame, card_id=card_id, map_role=map_role, battle_recovered=battle_recovered,
+            )
+        finally:
+            self._in_retreat_suppression = False
+
+    def _suppress_on_recovered_field(self, frame, *, card_id, map_role, battle_recovered):
         action = SUPPRESS_ACTION
         existing = self.progress.get_action_record(card_id, map_role, action.name)
         early = self._existing_record_outcome(action, existing)
@@ -109,7 +134,10 @@ class SkillExecutionMixin:
             if not self.progress.weekly_action_complete(card_id, map_role, SUMMON_ACTION.name):
                 # Return control to the interrupted summon so it can settle first.
                 return
-            stop = self._wait_summon_settled(card_id, map_role, after_retreat=True)
+            stop = (
+                None if battle_recovered
+                else self._wait_summon_settled(card_id, map_role, after_retreat=True)
+            )
             if stop is not None:
                 raise RuntimeError(stop.message)
             frame = self.vision.capture()
@@ -117,10 +145,24 @@ class SkillExecutionMixin:
             raise RuntimeError("退战压制准备期间场景再次变化，停止采集")
         self._status("技能组切换", "目标地图已确认，切换第一组并优先压制")
         self.task.operate_click(*SKILL_GROUP_RELATIVE_POINTS[1], after_sleep=0.0)
+        # One initial cast and at most one reserved retry may be dispatched.
+        for _attempt in range(2):
+            generation = self._skill_field_generation
+            self._suppress_recovered_attempt(card_id=card_id, map_role=map_role)
+            existing = self.progress.get_action_record(card_id, map_role, action.name)
+            if not (
+                generation != self._skill_field_generation and existing
+                and existing.get("state") in {"clicked", "blocked"}
+                and not existing.get("retry_used")
+            ):
+                return
+
+    def _suppress_recovered_attempt(self, *, card_id, map_role):
+        action = SUPPRESS_ACTION
+        existing = self.progress.get_action_record(card_id, map_role, action.name)
         detections = []
         counts = []
         baseline = self.progress.trusted_action_baseline(action.name)
-        unresolved = self.progress.has_unresolved_action(card_id, map_role, action.name)
         for _sample in range(ACTION_ICON_DETECTION_SAMPLES):
             frame = self.vision.capture()
             if self.navigator._black_frame(frame) or self.navigator._field_battle_visible(frame):
@@ -131,7 +173,7 @@ class SkillExecutionMixin:
                 counts.clear()
                 continue
             detections.append(detection)
-            if detection.state is ActionIconState.AVAILABLE and not unresolved:
+            if detection.state is ActionIconState.AVAILABLE:
                 count = self._read_count(
                     action, detection, frame=frame, ocr_scale=SKILL_OCR_UPSCALE,
                     known_limit=baseline[1] if baseline else None,
@@ -154,29 +196,44 @@ class SkillExecutionMixin:
             raise RuntimeError("退战后压制图标未稳定确认，未点击")
         detection = self._stable_detection(last, 2)
         self._report_icon_detection(action, detection)
+        count = counts[0] if len(counts) == 2 and counts[0] == counts[1] else None
+        observation = CountWindowObservation(
+            count, count is not None,
+            count is not None and (baseline is None or count[1] != baseline[1]),
+        )
+        retry = False
+        if (existing and existing.get("state") in {"armed", "clicked", "blocked"}
+                and detection.state is ActionIconState.AVAILABLE and count is not None):
+            failure = self._check_count_epoch(action, observation)
+            if failure is not None:
+                raise RuntimeError(failure.message)
+            if self.progress.recover_action_increment(card_id, map_role, action.name, count):
+                return
+            retry = (
+                existing.get("baseline") == list(count)
+                and self.progress.arm_action_retry(card_id, map_role, action.name, count)
+            )
         result = self._resume_pending_intent(
             action, existing, detection, card_id=card_id, map_role=map_role,
-            read_counts=False,
-        )
+            read_counts=False, observation=observation,
+        ) if not retry else None
         if result is None and detection.state is ActionIconState.USED:
             result = self._resolve_preexisting_used(
                 action, detection, card_id=card_id, map_role=map_role,
             )
         if result is not None:
             if not result.completed:
-                raise RuntimeError(result.message)
+                self._status("退战压制", result.message)
             return
-        count = counts[0] if len(counts) == 2 and counts[0] == counts[1] else None
-        before, failure = self._prepare_before_click(
+        before, failure = (count, None) if retry else self._prepare_before_click(
             action, detection, card_id=card_id, map_role=map_role,
-            observation=CountWindowObservation(
-                count, count is not None,
-                count is not None and (baseline is None or count[1] != baseline[1]),
-            ),
+            observation=observation,
         )
         if failure is not None:
             raise RuntimeError(failure.message)
-        if not self.progress.arm_action(card_id, map_role, action.name, baseline=before):
+        if not retry and not self.progress.arm_action(
+            card_id, map_role, action.name, baseline=before,
+        ):
             raise RuntimeError("退战压制已被每日额度或未决动作阻止")
         self._status("导航状态", "目标地图已确认，优先压制")
         try:
@@ -188,12 +245,236 @@ class SkillExecutionMixin:
                 self.progress.mark_action_unsent(card_id, map_role, action.name)
             raise
         self.progress.mark_action_clicked(card_id, map_role, action.name)
+        prepared_generation = self._skill_field_generation
         result = self._verify_dispatched_action(
-            action, (detection, before, self._skill_field_generation),
+            action, (detection, before, prepared_generation),
             card_id=card_id, map_role=map_role,
         )
         if not result.completed:
+            existing = self.progress.get_action_record(card_id, map_role, action.name)
+            if (existing and existing.get("state") in {"clicked", "blocked"}
+                    and (existing.get("retry_used")
+                         or prepared_generation == self._skill_field_generation)):
+                self.progress.mark_action_blocked(card_id, map_role, action.name, result.message)
             self._status("退战压制", result.message)
+
+    def _suppress_after_navigation_escape(
+        self, frame, *, card, completed, required_actions,
+    ) -> bool:
+        """Immediately suppress on-field monsters after a confirmed navigation escape.
+
+        Skips area-map location checks and records daily consumption in a dedicated
+        escape slot without touching weekly map completion evidence.
+        """
+        action = SUPPRESS_ACTION
+        if getattr(self.navigator, "_entered_card_id", None) != card.card_id:
+            return False
+        if not self._recovery_suppression_enabled or action.name not in required_actions:
+            return False
+        if getattr(self, "_in_retreat_suppression", False):
+            return False
+        state = self.progress.state
+        if state is None or (state.depleted_today and state.depleted_requirements is None):
+            return False
+        remaining_targets = [item for item in card.targets if item.key not in completed]
+        remaining_planned = self.progress.collection_plan_requirements(
+            remaining_targets,
+            card_id=card.card_id,
+            required_actions=required_actions,
+        ).get(action.name, 0)
+        if not self.progress.can_reserve_action(action.name, remaining_planned + 1):
+            self._status("导航逃脱压制", "压制额度不足以预留额外清怪，跳过")
+            return False
+        if self.progress.has_unresolved_action_for(action.name):
+            self._status("导航逃脱压制", "存在未决压制记录，跳过即时压制")
+            return False
+        escape_role = self.progress.next_escape_suppress_role(card.card_id)
+        if escape_role is None:
+            self._status("导航逃脱压制", f"{card.card_id}今日逃脱压制槽位已满，跳过")
+            return False
+        if (
+            frame is None
+            or self.navigator._black_frame(frame)
+            or self.navigator._field_battle_visible(frame)
+        ):
+            return False
+        self._in_retreat_suppression = True
+        try:
+            self._forget_skill_evidence()
+            initial = self.action_icons.detect(frame, action.icon)
+            if initial.state not in {ActionIconState.AVAILABLE, ActionIconState.USED}:
+                self._status("技能组切换", "导航逃脱后切换第一组并优先压制")
+                self.task.operate_click(*SKILL_GROUP_RELATIVE_POINTS[1], after_sleep=0.0)
+            for _attempt in range(2):
+                generation = self._skill_field_generation
+                result = self._suppress_navigation_escape_attempt(
+                    card_id=card.card_id,
+                    escape_role=escape_role,
+                    remaining_planned=remaining_planned,
+                )
+                if result is None:
+                    return False
+                if result.completed:
+                    return True
+                existing = self.progress.get_action_record(card.card_id, escape_role, action.name)
+                if not (
+                    existing is not None
+                    and existing.get("state") in {"clicked", "blocked"}
+                    and not existing.get("retry_used")
+                    and (generation != self._skill_field_generation or result.press_again)
+                ):
+                    return False
+            return False
+        finally:
+            self._in_retreat_suppression = False
+
+    def _suppress_navigation_escape_attempt(
+        self, *, card_id: str, escape_role: str, remaining_planned: int,
+    ) -> SkillExecutionResult | None:
+        action = SUPPRESS_ACTION
+        existing = self.progress.get_action_record(card_id, escape_role, action.name)
+        detections: list[ActionIconDetection] = []
+        counts: list[tuple[int, int] | None] = []
+        baseline = self.progress.trusted_action_baseline(action.name)
+        frame = None
+        max_samples = max(5, ACTION_ICON_DETECTION_SAMPLES)
+        for sample in range(max_samples):
+            frame = self.vision.capture()
+            if (
+                frame is None
+                or self.navigator._black_frame(frame)
+                or self.navigator._field_battle_visible(frame)
+            ):
+                if existing and existing.get("state") == "clicked":
+                    self.progress.mark_action_blocked(
+                        card_id, escape_role, action.name, "导航逃脱压制复核期间场景变化",
+                    )
+                return None
+            detection = self.action_icons.detect(frame, action.icon)
+            if detection.state not in {ActionIconState.AVAILABLE, ActionIconState.USED}:
+                detections.clear()
+                counts.clear()
+            else:
+                detections.append(detection)
+                if detection.state is ActionIconState.AVAILABLE:
+                    count = self._read_count(
+                        action, detection, frame=frame, ocr_scale=SKILL_OCR_UPSCALE,
+                        known_limit=baseline[1] if baseline else None,
+                    )
+                    if baseline is None or (count is not None and count[1] != baseline[1]):
+                        confirmed = self._read_count(
+                            action, detection, frame=frame, ocr_scale=SKILL_OCR_FALLBACK_UPSCALE,
+                            bordered=True,
+                        )
+                        if confirmed != count:
+                            count = None
+                    counts.append(count)
+                if len(detections) == 2:
+                    break
+            if sample + 1 < max_samples:
+                self.task.sleep(ACTION_ICON_DETECTION_INTERVAL)
+        if (
+            frame is None
+            or len(detections) != 2
+            or not self._action_detection_is_stable(detections[0], detections[1])
+        ):
+            self._status("导航逃脱压制", "逃脱后压制图标未稳定确认，未点击")
+            if existing and existing.get("state") == "clicked":
+                self.progress.mark_action_blocked(
+                    card_id, escape_role, action.name, "逃脱压制补点复核未稳定确认图标",
+                )
+            return None
+        detection = self._stable_detection(detections[1], 2)
+        self._report_icon_detection(action, detection)
+        count = counts[0] if len(counts) == 2 and counts[0] == counts[1] else None
+        observation = CountWindowObservation(
+            count, count is not None,
+            count is not None and (baseline is None or count[1] != baseline[1]),
+        )
+        retrying = existing is not None and existing.get("state") in {"armed", "clicked", "blocked"}
+        if retrying:
+            if detection.state is ActionIconState.USED:
+                self.progress.mark_action_local_done(
+                    card_id, escape_role, action.name, pending=True,
+                )
+                return SkillExecutionResult(True, pending_actions=(action.name,))
+            if count is None:
+                self.progress.mark_action_blocked(
+                    card_id, escape_role, action.name, "导航逃脱压制补点复核未读清次数",
+                )
+                return None
+            if self._check_count_epoch(action, observation) is not None:
+                return None
+            if self.progress.recover_action_increment(card_id, escape_role, action.name, count):
+                return SkillExecutionResult(True)
+            if not (
+                existing.get("baseline") == list(count)
+                and self.progress.can_reserve_action(action.name, remaining_planned + 1)
+                and self.progress.arm_action_retry(card_id, escape_role, action.name, count)
+            ):
+                self.progress.mark_action_blocked(
+                    card_id, escape_role, action.name, "导航逃脱压制补点条件不满足",
+                )
+                return None
+        else:
+            if detection.state is ActionIconState.USED:
+                self._status("导航逃脱压制", "当前地图压制已不可用，跳过不写账本")
+                return None
+            if count is None:
+                self._status("导航逃脱压制", "逃脱后压制次数未稳定读清，未点击")
+                return None
+            if self._check_count_epoch(action, observation) is not None:
+                return None
+            self.progress.reconcile_pending(
+                action.name, count, confirmed_limit=observation.limit_confirmed,
+            )
+            if (
+                self.progress.pending_count(action.name) > 0
+                or self.progress.has_unresolved_action_for(action.name)
+                or self.progress.trusted_action_baseline(action.name) != count
+                or count[0] >= count[1]
+                or not self.progress.can_reserve_action(action.name, remaining_planned + 1)
+            ):
+                self._status(
+                    "导航逃脱压制", f"压制预算或对账条件未满足（{count[0]}/{count[1]}），跳过",
+                )
+                return None
+            self._count_actions_seen.add(action.name)
+            if not self.progress.arm_action(card_id, escape_role, action.name, baseline=count):
+                return None
+        self._status("导航状态", f"导航逃脱后优先压制（{escape_role}）")
+        try:
+            self.vision.click_client(
+                detection.match.center, frame.shape, down_time=SKILL_PRESS_SECONDS,
+            )
+        except Exception as error:
+            if getattr(error, "input_not_dispatched", False):
+                self.progress.mark_action_unsent(card_id, escape_role, action.name)
+            raise
+        self.progress.mark_action_clicked(card_id, escape_role, action.name)
+        prepared_generation = self._skill_field_generation
+        result = self._verify_dispatched_action(
+            action, (detection, count, prepared_generation),
+            card_id=card_id, map_role=escape_role,
+        )
+        if not result.completed:
+            latest = self.progress.get_action_record(card_id, escape_role, action.name)
+            if (
+                latest is not None
+                and latest.get("state") in {"clicked", "blocked"}
+                and (
+                    latest.get("retry_used")
+                    or (
+                        prepared_generation == self._skill_field_generation
+                        and not result.press_again
+                    )
+                )
+            ):
+                self.progress.mark_action_blocked(
+                    card_id, escape_role, action.name, result.message,
+                )
+            self._status("导航逃脱压制", result.message)
+        return result
 
     @staticmethod
     def _action_detection_is_stable(
@@ -365,6 +646,63 @@ class SkillExecutionMixin:
                 observed_samples,
             )
         return best_frame, best_detection
+
+    def _recover_background_interfered_action(self, action, frame, detection, *, existing):
+        baseline = self.progress.trusted_action_baseline(action.name)
+
+        def fraction(current_frame):
+            count = self._read_count(action, frame=current_frame, require_fraction=True)
+            return count if (
+                count is not None and 0 <= count[0] <= count[1] and count[1] > 0
+                and (baseline is None or count[1] == baseline[1])
+            ) else None
+
+        if (not action.icon.dimmed_means_used or action.fixed_count_relative_roi is None
+                or frame is None or fraction(frame) is None):
+            return frame, detection
+        previous = background_previous = None
+        background_stable = False
+        recoveries = 0
+        for _sample in range(ACTION_BACKGROUND_RECHECK_SAMPLES):
+            self.task.sleep(ACTION_BACKGROUND_RECHECK_INTERVAL)
+            current_frame, recovered = self._capture_skill_field()
+            if recovered:
+                recoveries += 1
+                previous = background_previous = None
+                background_stable = False
+                if recoveries > 2:
+                    raise RuntimeError("技能背景复核期间反复发生场景切换，停止采集")
+                baseline = self.progress.trusted_action_baseline(action.name)
+            current = self.action_icons.detect(current_frame, action.icon)
+            if previous is not None and self._action_detection_is_stable(previous, current):
+                return current_frame, self._stable_detection(current, 2)
+            previous = current
+            match = current.match
+            background = (
+                existing is None and current.relative_contrast is not None
+                and current.relative_contrast <= LIMITED_ACTION_USED_MAX_CONTRAST
+                and match.score >= action.icon.identity_min_score
+                and match.pixel_score >= USED_BACKGROUND_INTERFERENCE_MIN_PIXEL
+                and match.zncc_score >= USED_BACKGROUND_INTERFERENCE_MIN_ZNCC
+                and match.gradient_zncc_score >= USED_BACKGROUND_INTERFERENCE_MIN_GRADIENT
+                and match.edge_score >= LIMITED_ACTION_EVIDENCE_MIN_EDGE
+                and current.candidate_margin >= ACTION_ICON_EVIDENCE_MIN_MARGIN
+                and not self.action_icons.layout_conflicts(current_frame, (action.icon,))
+                and fraction(current_frame) is not None
+            )
+            candidate = replace(current, state=ActionIconState.USED, semantic_state="used")
+            background_stable = bool(
+                background and background_previous is not None
+                and self._action_detection_is_stable(background_previous, candidate)
+            )
+            background_previous = candidate if background else None
+            frame, detection = current_frame, current
+        if background_stable:
+            detection = self._stable_detection(replace(
+                background_previous,
+                reason="半透明变暗图标受背景干扰，由结构与同帧次数分数确认已用",
+            ), 2)
+        return frame, detection
 
     def _forget_skill_evidence(self) -> None:
         """技能栏未确认时丢弃旧观察，避免失败转储误导排查。"""
@@ -983,7 +1321,8 @@ class SkillExecutionMixin:
         result = self._verify_clicked_action(
             action, prepared, feedback, card_id=card_id, map_role=map_role,
         )
-        if action is SUPPRESS_ACTION and result.press_again:
+        if (action is SUPPRESS_ACTION and result.press_again
+                and not getattr(self, "_in_retreat_suppression", False)):
             return self._retry_missed_suppression(prepared, result, card_id, map_role)
         return result
 
@@ -1084,7 +1423,7 @@ class SkillExecutionMixin:
                 "召集演出", f"点击后={sampled_at - clicked_at:.2f}s；横幅匹配={banner[0]:.3f}"
             )
             if sampled_at >= ready_at and banner[0] < ACTION_FEEDBACK_RELEVANCE_RATIO:
-                if not self._on_collection_target(card_id, map_role):
+                if not after_retreat and not self._on_collection_target(card_id, map_role):
                     return SkillExecutionResult(False, message="召集后目标地图未确认，停止压制")
                 if not after_retreat and not self._open_skill_menu(
                     (SUBDUE_ICON,), allow_group_one_recovery=True
@@ -1148,6 +1487,7 @@ class SkillExecutionMixin:
         ):
             self._status(f"{action.name}状态", "本周已有完成证据，跨日续跑跳过")
             return SkillExecutionResult(True)
+        initial_generation = self._skill_field_generation
         frame, detection = self._detect_action_icon(
             action.icon,
             require_stable=True,
@@ -1156,6 +1496,32 @@ class SkillExecutionMixin:
         early = self._existing_record_outcome(action, existing)
         if early is not None:
             return early
+        if (
+            action is SUPPRESS_ACTION
+            and self._skill_field_generation != initial_generation
+            and existing is not None
+            and existing.get("state") == "blocked"
+        ):
+            return SkillExecutionResult(
+                False,
+                message=str(existing.get("message") or "压制旧点击待核验"),
+                review_required=True,
+            )
+        if not detection.stable or detection.state is ActionIconState.ABSENT:
+            frame, detection = self._recover_background_interfered_action(
+                action, frame, detection, existing=existing,
+            )
+            # Recovery may itself finish an intent while escaping an encounter.
+            existing = self.progress.get_action_record(card_id, map_role, action.name)
+            early = self._existing_record_outcome(action, existing)
+            if early is not None:
+                return early
+            if self._skill_field_generation != initial_generation:
+                return SkillExecutionResult(
+                    False, message="背景复核期间场景变化，恢复后重新准备技能",
+                    press_again=not (existing and existing.get("state") == "blocked"),
+                    review_required=bool(existing and existing.get("state") == "blocked"),
+                )
         self._report_icon_detection(action, detection)
         if (
             detection.state in {ActionIconState.AVAILABLE, ActionIconState.USED}
@@ -1213,18 +1579,38 @@ class SkillExecutionMixin:
         self, action, prepared, *, card_id, map_role, suppression_retry=False
     ):
         detection, before, generation = prepared
+
+        def current_outcome():
+            existing = self.progress.get_action_record(card_id, map_role, action.name)
+            early = self._existing_record_outcome(action, existing)
+            if early is not None:
+                return early
+            if (action is SUPPRESS_ACTION and generation != self._skill_field_generation
+                    and existing is not None and existing.get("state") == "blocked"):
+                return SkillExecutionResult(
+                    False, message=str(existing.get("message") or "压制旧点击待核验"),
+                    review_required=True,
+                )
+            return None
+
+        early = current_outcome()
+        if early is not None:
+            return early
         after_summon = (action is SUPPRESS_ACTION and not suppression_retry
                         and self._recent_summon_press(card_id, map_role) is not None)
         if after_summon:
             stop = self._wait_summon_settled(card_id, map_role)
+            early = current_outcome()
+            if early is not None:
+                return early
             if stop is not None:
                 return stop
         observed_at = monotonic()
         frame, recovered = self._capture_skill_field()
-        existing = self.progress.get_action_record(card_id, map_role, action.name)
-        early = self._existing_record_outcome(action, existing)
+        early = current_outcome()
         if early is not None:
             return early
+        existing = self.progress.get_action_record(card_id, map_role, action.name)
         fresh = self.action_icons.detect(frame, action.icon)
         if (
             recovered or generation != self._skill_field_generation
@@ -1269,6 +1655,9 @@ class SkillExecutionMixin:
                     False, message=f"{action.name}投递前次数未能与基线核对", review_required=True,
                 )
             frame, recovered = self._capture_skill_field()
+            early = current_outcome()
+            if early is not None:
+                return early
             fresh = self.action_icons.detect(frame, action.icon)
             if recovered or not self._action_detection_is_stable(detection, fresh):
                 return SkillExecutionResult(False, message="点击前现场变化", press_again=True)
@@ -1342,6 +1731,21 @@ class SkillExecutionMixin:
             require_stable=True,
         )
         self._report_icon_detection(action, post_detection)
+        if action is SUPPRESS_ACTION and _generation != self._skill_field_generation:
+            existing = self.progress.get_action_record(card_id, map_role, action.name)
+            early = self._existing_record_outcome(action, existing)
+            if early is not None:
+                return early
+            if getattr(self, "_in_retreat_suppression", False) or (
+                existing is not None and existing.get("state") == "blocked"
+            ):
+                message = (
+                    str(existing.get("message") or "")
+                    if existing is not None else ""
+                ) or "压制核验被遭遇战打断，退战后读取次数复核"
+                return SkillExecutionResult(
+                    False, message=message, review_required=True,
+                )
         return self._finish_after_click(
             action,
             card_id=card_id,
@@ -1391,6 +1795,7 @@ class SkillExecutionMixin:
         card_id: str,
         map_role: CollectionMapRole,
         read_counts: bool = True,
+        observation: CountWindowObservation | None = None,
     ) -> SkillExecutionResult | None:
         if existing is None:
             return None
@@ -1415,7 +1820,7 @@ class SkillExecutionMixin:
                 message="稳定已使用状态已确认；次数待后续明亮帧对账",
                 pending_actions=(action.name,),
             )
-        observation = CountWindowObservation(None, False)
+        observation = observation or CountWindowObservation(None, False)
         if read_counts and detection.stable and detection.state is ActionIconState.AVAILABLE:
             observation = self._read_count_window(action, detection, require_fraction=True)
             if observation.count is not None and observation.is_stable:
