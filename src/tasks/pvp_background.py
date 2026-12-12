@@ -1,19 +1,58 @@
-"""Interpret the game's background battle indicator without estimating duration."""
+"""Interpret the game's background battle indicator and estimate time for display."""
 
 import re
 import unicodedata
 from dataclasses import dataclass
+from math import ceil, isfinite
+from time import time
 from typing import Literal
 
+from src.ui.text import tr
 from src.utils.ocr_utils import normalize_ocr_text
 
+BACKGROUND_STAGE = "后台自动战斗"
 BACKGROUND_INDICATOR_ROI = (0.21, 0.135, 0.275, 0.197)
 BACKGROUND_INDICATOR_FALLBACK_POINT = (0.242, 0.166)
+# Observed at 1×. An elapsed estimate never authorizes opening a report.
+SECONDS_PER_BATTLE = 20.5
+
+
+def background_progress(record: dict, now: float | None = None) -> tuple[str, int | None]:
+    """Return the last observed count and an optional estimate in seconds."""
+    evidence = record.get("evidence", {})
+    if record.get("state") != "pending" or evidence.get("phase") != "running":
+        return "", None
+    count, done = evidence.get("count"), evidence.get("done_count")
+    if type(count) is not int or count <= 0:
+        return "", None
+    if type(done) is int and 0 <= done < count and evidence.get("observed_total") == count:
+        progress, anchor = f"{done}/{count}", record.get("time")
+    else:
+        progress, done, anchor = "", 0, evidence.get("started")
+    now = time() if now is None else now
+    if (evidence.get("multiplier") != 1 or not isinstance(anchor, (int, float))
+            or not isfinite(anchor) or not 0 < anchor <= now):
+        return progress, None
+    return progress, max(0, ceil((count - done) * SECONDS_PER_BATTLE - (now - anchor)))
+
+
+def background_summary(record: dict, now: float | None = None) -> tuple[str, int | None]:
+    """Return the localized status and seconds left on a live countdown."""
+    if record.get("state") != "pending":
+        return "", None
+    progress, seconds = background_progress(record, now)
+    if seconds == 0 or record.get("evidence", {}).get("phase") != "running":
+        return tr("战报待核验"), None
+    label = tr("上次 {progress}").format(progress=progress) if progress else tr("场次未读清")
+    if seconds:
+        eta = f"{seconds // 60}:{seconds % 60:02d}"
+        label = tr("{label} · 约{eta}").format(label=label, eta=eta)
+    return label, seconds
 
 
 @dataclass(frozen=True)
 class BackgroundIndicator:
-    status: Literal["running", "completed"]
+    status: Literal["running", "completed", "unclear"]
     done: int | None
     total: int | None
     text: str
@@ -136,4 +175,4 @@ def format_background_progress(indicator, expected_total=None) -> str:
         return f"已完成 {total}/{total}" if total else "已完成"
     if indicator.total is not None:
         return f"{indicator.done}/{indicator.total}"
-    return "进行中（次数未读清）"
+    return tr("进行中（次数未读清）")
