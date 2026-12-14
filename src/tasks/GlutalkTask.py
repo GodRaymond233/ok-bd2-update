@@ -51,6 +51,7 @@ from src.tasks.glutalk_vision import (
     reply_button_point,
     reply_message_state,
     unavailable_contact,
+    unlock_close_point,
     unread_badge_point,
     unread_count,
 )
@@ -80,10 +81,8 @@ TALK_TEMPLATE = TemplateSpec(
     relative_roi=(0.45, 0.68, 1.0, 1.0),
 )
 
-# 2026-11-17 实机测得的另一种插图页：右侧中部的关闭「×」（OCR 读作 C，
-# 中心约 (0.924, 0.564)），只在没有左上返回条时使用。
-UNLOCK_CLOSE_POINT = (0.924, 0.564)
-
+# 仅在“获得好感度特效/心契之约”与“主界面设置”同时命中时使用。
+UNLOCK_BACK_POINT = (0.09, 0.046)
 UNLOCK_ATTEMPTS = 3
 LIST_SCROLL_POINT = (0.38, 0.56)
 LIST_SCROLL_MAX = 8
@@ -298,9 +297,15 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
     def return_home_after_run(self):
         return self.waits_for_login
 
-    def _exit_unlock(self, frame, attempt):
-        if not self._click_top_left_back(frame, attempt):
-            self.operate_click(*UNLOCK_CLOSE_POINT, name="格鲁TALK特效页关闭", after_sleep=0.3)
+    def _exit_unlock(self, frame, boxes, attempt):
+        if self._click_top_left_back(frame, attempt):
+            return
+        height, width = frame.shape[:2]
+        close = unlock_close_point(boxes, width, height) if attempt == 2 else None
+        self.operate_click(
+            *(close or UNLOCK_BACK_POINT), require_fresh_target=True, after_sleep=0.3,
+            name="格鲁TALK插图关闭" if close else "格鲁TALK解锁页左上返回",
+        )
 
     def _close_talk_window(self, deadline: float = float("inf"), max_attempts: int = 3) -> bool:
         """Close the GLU TALK overlay with bounded retries before home recovery."""
@@ -322,7 +327,7 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
                 return False
             if page == "unlock":
                 try:
-                    unsent_retry.call(self._exit_unlock, frame, attempts[page] + 1)
+                    unsent_retry.call(self._exit_unlock, frame, boxes, attempts[page] + 1)
                 except InputTargetChanged as error:
                     if not unsent_retry.allow(error):
                         raise
@@ -628,12 +633,12 @@ class GlutalkTask(TaskVisionMixin, BaseBD2Task):
             action: TalkAction | None = None
 
             if view.page == "unlock":
-                # 特效插图可能隐藏返回条，右侧有关闭位。每次点击后重新判定页面。
+                # 每次点击后重新判定页面，避免把插图关闭动作带入下一页。
                 if unlock_attempts >= UNLOCK_ATTEMPTS:
                     self.info_set("状态", "解锁页多次尝试仍无法退出，停止。")
                     return "failed"
                 try:
-                    unsent_retry.call(self._exit_unlock, frame, unlock_attempts + 1)
+                    unsent_retry.call(self._exit_unlock, frame, boxes, unlock_attempts + 1)
                 except InputTargetChanged as error:
                     if not unsent_retry.allow(error):
                         raise

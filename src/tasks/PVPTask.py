@@ -10,7 +10,11 @@ import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
 from src.icons import TaskIcon as FluentIcon
-from src.interaction.BD2Interaction import InputTargetChanged, UnsentInputRetry
+from src.interaction.BD2Interaction import (
+    MAX_UNSENT_RETRIES,
+    InputTargetChanged,
+    UnsentInputRetry,
+)
 from src.tasks import run_history
 from src.tasks.BaseBD2Task import (
     FIEND_HUNT_REWARD_TITLE,
@@ -50,7 +54,9 @@ from src.utils.calibration import FHD_1080, HD_720, QHD_1440
 from src.utils.cartridge_quick_switch import (
     BATTLE_GAMEPLAY_CATEGORY_LABEL,
     GAMEPLAY_CATEGORY_HIGHLIGHT_MIN_RATIO,
+    LIFE_GAMEPLAY_CATEGORY_LABEL,
     QUICK_SWITCH_SEARCH_REGIONS,
+    read_layout,
 )
 from src.utils.home_confirmation import (
     HOME_DIMMED_P95_THRESHOLD_DEFAULT,
@@ -642,9 +648,7 @@ class PVPTask(BaseBD2Task):
                 h, w = frame.shape[:2]
                 stop_state, cancel = stop_auto_battle_cancel_point(boxes, w, h)
                 if stop_state != "absent":
-                    if cancel:
-                        self.operate_click(*cancel, after_sleep=.5,
-                                           name="取消停止后台战斗", require_fresh_target=True)
+                    if cancel and self._click_cancel_stop_dialog(cancel) is not False:
                         return "aborted_stop_dialog"
                     self.sleep(.5)
                     continue
@@ -652,6 +656,32 @@ class PVPTask(BaseBD2Task):
                     return self._close_background_report(record, frame, boxes, text)
                 self.sleep(.5)
         return "not_opened"
+
+    def _click_cancel_stop_dialog(self, initial_cancel):
+        cancel = initial_cancel
+        relocating = False
+
+        def click_cancel():
+            nonlocal cancel, relocating
+            if relocating:
+                fresh = self.capture_frame()
+                if fresh is None:
+                    return False
+                fresh_boxes = self._quick_vision().ocr_boxes(
+                    fresh, "PVP 后台战报", target_height=1080,
+                )
+                fh, fw = fresh.shape[:2]
+                fresh_state, cancel = stop_auto_battle_cancel_point(fresh_boxes, fw, fh)
+                if fresh_state == "absent":
+                    return True
+                if not cancel:
+                    return False
+            relocating = True
+            return self.operate_click(
+                *cancel, after_sleep=.5, name="取消停止后台战斗", require_fresh_target=True,
+            )
+
+        return self.click_relocating_unsent(click_cancel)
 
     def _click_completed_background_icon(self, expected_total=None):
         frame = self.capture_frame()
@@ -670,15 +700,32 @@ class PVPTask(BaseBD2Task):
         closed = False
         home_frames = 0
         clicks = 0
+        input_retry = UnsentInputRetry()
         deadline = monotonic() + 8.0
         while monotonic() < deadline:
             if home_popup_kind(text) == "反复战斗结果":
                 home_frames = 0
                 point, _, _ = home_popup_target("反复战斗结果", frame, boxes)
                 if point and clicks < 3:
-                    self.operate_click(*point, after_sleep=.5, require_fresh_target=True,
-                                       name="关闭后台战报")
-                    clicks += 1
+                    try:
+                        sent = input_retry.call(
+                            self.operate_click,
+                            *point,
+                            after_sleep=.5,
+                            require_fresh_target=True,
+                            name="关闭后台战报",
+                        )
+                    except InputTargetChanged as error:
+                        if not input_retry.allow(error):
+                            raise
+                        self.info_set(
+                            "输入恢复",
+                            f"原地重新识别（{input_retry.used}/{MAX_UNSENT_RETRIES}）",
+                        )
+                    else:
+                        if sent is not False:
+                            input_retry = UnsentInputRetry()
+                            clicks += 1
             elif self._background_home(frame):
                 home_frames += 1
                 if home_frames >= 2:
@@ -811,11 +858,21 @@ class PVPTask(BaseBD2Task):
             return False
 
         self.info_set("当前阶段", "选择 PVP 卡带1号位")
-        if not self.quick_switch_panel().fixed_slot(BATTLE_GAMEPLAY_CATEGORY_LABEL, 1):
+        before = None
+
+        def record_panel(frame, layout):
+            nonlocal before
+            before = layout
+            self._log_cart_panel("点击前", layout, self._match(frame, PVP_MEDALS_TEMPLATE).score)
+
+        if not self.quick_switch_panel().fixed_slot(
+            BATTLE_GAMEPLAY_CATEGORY_LABEL, 1, before_click=record_panel,
+        ):
             return False
 
         if self._wait_for_pvp_hub_after_cart(
             timeout=float(self.config.get("PVP 入场等待秒数", 30.0)),
+            initial_panel=before,
         ):
             self._clear_pvp_hub_notice_if_present()
             return True
@@ -840,10 +897,19 @@ class PVPTask(BaseBD2Task):
         self,
         timeout: float,
         interval: float = 0.5,
+        initial_panel=None,
     ) -> bool:
         return self._wait_for_pvp_hub_clearing_overlays(
             timeout, phase="PVP 入场", diagnostic="pvp_hub_entry_failed", interval=interval,
+            from_cart=True, initial_panel=initial_panel,
         )
+
+    def _log_cart_panel(self, phase, layout, score):
+        slot = layout.row.slot(1) if layout else None
+        self.info_set("PVP 快切复核", (
+            f"{phase} 类别={layout.selected if layout else '-'} "
+            f"置顶={layout.pinned_slots if layout else '-'} 1号位={slot} 奖牌={score:.3f}"
+        ))
 
     def _wait_for_pvp_hub_clearing_overlays(
         self,
@@ -853,6 +919,8 @@ class PVPTask(BaseBD2Task):
         diagnostic: str,
         interval: float = 0.5,
         entry_ready=None,
+        from_cart=False,
+        initial_panel=None,
     ) -> bool:
         """Clear paired special-page controls before accepting a stable PVP hub."""
         end_at = monotonic() + max(0.0, timeout)
@@ -864,6 +932,8 @@ class PVPTask(BaseBD2Task):
         last_text = ""
         last_hub_score = -1.0
         hub_candidate_at: float | None = None
+        same_panel_reads = 0
+        panel_visible = False
         self.info_set(
             f"{phase}特殊页面模式",
             "赛季奖励、魔兽奖励及升降级",
@@ -887,6 +957,40 @@ class PVPTask(BaseBD2Task):
             has_rank_overlay = any(
                 title in self._normalize_text(text) for title in RANK_OVERLAY_TITLES
             )
+            if from_cart:
+                layout = read_layout(frame, boxes)
+                hints = sum(label in text for label in (
+                    BATTLE_GAMEPLAY_CATEGORY_LABEL, LIFE_GAMEPLAY_CATEGORY_LABEL, "查看战场奖励",
+                ))
+                # 全图可能漏掉整排页签，放行背景奖牌或点击特殊页之前再查面板区域。
+                ready_to_accept = (hub_candidate_at is not None
+                                   and now - hub_candidate_at >= PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS)
+                ready_to_press = action_name is not None and action_name == candidate
+                if layout is None and (hints or ready_to_accept or ready_to_press):
+                    layout = self.quick_switch_panel().observe(
+                        frame, BATTLE_GAMEPLAY_CATEGORY_LABEL,
+                    )
+                panel_visible = layout is not None or hints >= 2
+                loading = self._passes(self._match(frame, LOADING_TEMPLATE), LOADING_TEMPLATE)
+                if (not layout or not initial_panel or loading or has_rank_overlay or action_name
+                        or layout.pinned_slots
+                        or abs(layout.row.y - initial_panel.row.y) > .012
+                        or not self.quick_switch_panel().confirms(
+                            layout, BATTLE_GAMEPLAY_CATEGORY_LABEL,
+                        )):
+                    initial_panel = None
+                else:
+                    same_panel_reads += 1
+                if panel_visible or loading:
+                    candidate = hub_candidate_at = None
+                    last_hub_score = self._match(frame, PVP_MEDALS_TEMPLATE).score
+                    self._log_cart_panel(
+                        "加载中" if loading else "面板仍在", layout, last_hub_score,
+                    )
+                    self.sleep(interval)
+                    continue
+                if monotonic() > end_at:
+                    break
             if action_name or has_rank_overlay:
                 hub_candidate_at = None
                 stable_page = candidate == action_name and action_name is not None
@@ -928,7 +1032,8 @@ class PVPTask(BaseBD2Task):
                         presses[action_name] = presses.get(action_name, 0) + 1
                         pressed_at[action_name] = now
                         action_count += 1
-                        end_at = max(end_at, monotonic() + max(0.0, timeout))
+                        if not from_cart:
+                            end_at = max(end_at, monotonic() + max(0.0, timeout))
                         candidate = None
                         continue
                 # The hub artwork can remain visible behind these overlays. Never
@@ -963,6 +1068,12 @@ class PVPTask(BaseBD2Task):
 
         self.info_set(f"{phase}特殊页面 OCR", last_text or "-")
         self.info_set("PVP 箱庭", f"{last_hub_score:.3f}")
+        if panel_visible:
+            # 面板上的黄色三角无法证明当前卡带身份，不能据此重选或返回。
+            self.log_info(
+                f"镜中之战：快切面板未收起，初始布局连续 {same_panel_reads} 帧。"
+                "无法确认当前卡带，已停止，请收起面板后重试。"
+            )
         self.log_info(
             f"镜中之战：{phase}未确认 PVP 箱庭，"
             f"hub={last_hub_score:.3f}, special_page_ocr={last_text or '-'}, "
@@ -1357,6 +1468,24 @@ class PVPTask(BaseBD2Task):
                          log=False, name="PVP 自动战斗设置")
         return BattleMenu(frame, boxes)
 
+    def _click_menu_switch(self, label, enabled, initial_control):
+        control = initial_control
+        relocating = False
+
+        def click_switch():
+            nonlocal control, relocating
+            if relocating:
+                fresh = self._read_battle_menu()
+                control = fresh.background() if label == BACKGROUND else fresh.switch(label)
+                if control and control[0] == enabled:
+                    return "matched"
+                if not (control and control[1]):
+                    return False
+            relocating = True
+            return self.operate_click(*control[1], after_sleep=.8, require_fresh_target=True)
+
+        return self.click_relocating_unsent(click_switch)
+
     def _ensure_menu_switch(self, label, enabled):
         for attempt in range(PVP_CLICK_VERIFY_ATTEMPTS + 1):
             menu = self._read_battle_menu()
@@ -1366,7 +1495,8 @@ class PVPTask(BaseBD2Task):
             if attempt == PVP_CLICK_VERIFY_ATTEMPTS:
                 break
             if control and control[1]:
-                self.operate_click(*control[1], after_sleep=.8, require_fresh_target=True)
+                if self._click_menu_switch(label, enabled, control) == "matched":
+                    return True
             else:
                 self.sleep(.4)
         return False
@@ -1484,11 +1614,18 @@ class PVPTask(BaseBD2Task):
 
     def _select_max_battle_count(self) -> bool:
         self.info_set("当前阶段", "选择最大战斗次数")
-        menu = self._read_battle_menu()
-        _, point = menu.find("max", (.59, .55, .69, .63))
-        if not point:
-            return False
-        return self.operate_click(*point, after_sleep=.8, require_fresh_target=True) is not False
+
+        def click_max() -> bool:
+            menu = self._read_battle_menu()
+            _, point = menu.find("max", (.59, .55, .69, .63))
+            if not point:
+                return False
+            return (
+                self.operate_click(*point, after_sleep=.8, require_fresh_target=True)
+                is not False
+            )
+
+        return bool(self.click_relocating_unsent(click_max))
 
     def _multiplier_matches(self, multiplier: int, timeout: float = 2.0) -> bool:
         found, text = self._wait_for_ocr_patterns(
@@ -2186,11 +2323,14 @@ class PVPTask(BaseBD2Task):
         right, bottom = PVPTask._mf_point(x + width, y + height)
         return left, top, max(1, right - left), max(1, bottom - top)
 
-    def _click_screen_reference(self, x: int, y: int, after_sleep: float = 0.0):
-        self.operate_click(
-            max(0.0, min(1.0, x / ENTRY_REFERENCE_WIDTH)),
-            max(0.0, min(1.0, y / ENTRY_REFERENCE_HEIGHT)),
-            after_sleep=after_sleep,
+    def _click_screen_reference(self, x: int, y: int, after_sleep: float = 0.0) -> bool:
+        return (
+            self.operate_click(
+                max(0.0, min(1.0, x / ENTRY_REFERENCE_WIDTH)),
+                max(0.0, min(1.0, y / ENTRY_REFERENCE_HEIGHT)),
+                after_sleep=after_sleep,
+            )
+            is not False
         )
 
     @staticmethod

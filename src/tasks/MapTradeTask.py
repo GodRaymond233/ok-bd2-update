@@ -9,6 +9,7 @@ from ok.task.exceptions import FinishedException, TaskDisabledException
 from ok.util.file import get_relative_path
 
 from src.icons import TaskIcon as FluentIcon
+from src.interaction.BD2Interaction import InputTargetChanged
 from src.tasks.BaseBD2Task import BaseBD2Task
 from src.tasks.cartridge_collection import CollectionRouteUnconfirmed
 from src.tasks.map_trade.calendar import parse_manual_calendar
@@ -132,7 +133,7 @@ class MapAutomationTaskBase(BaseBD2Task):
             return "阈值必须是数字。"
         return None
 
-    def _run_phases(self, navigator, phases) -> bool:
+    def _run_phases(self, navigator, phases, *, return_home=None) -> bool:
         completed: list[str] = []
         failed: list[str] = []
         partial_warnings: list[str] = []
@@ -169,7 +170,8 @@ class MapAutomationTaskBase(BaseBD2Task):
                             f"{self.task_log_name}：{name}失败，停止后续阶段。"
                         )
                         break
-                except (TaskDisabledException, FinishedException, CollectionRouteUnconfirmed):
+                except (TaskDisabledException, FinishedException, CollectionRouteUnconfirmed,
+                        InputTargetChanged):
                     raise
                 except Exception as exc:
                     failed.append(name)
@@ -179,15 +181,16 @@ class MapAutomationTaskBase(BaseBD2Task):
                         f"{self.task_log_name}：{name}异常，停止后续阶段。"
                     )
                     break
-        except (TaskDisabledException, FinishedException, CollectionRouteUnconfirmed):
+        except (TaskDisabledException, FinishedException, CollectionRouteUnconfirmed,
+                InputTargetChanged):
             cancelled = True
             raise
         finally:
             if not cancelled:
                 self.info_set("当前阶段", "返回章节主页")
                 try:
-                    returned = navigator.return_home()
-                except (TaskDisabledException, FinishedException):
+                    returned = (return_home or navigator.return_home)()
+                except (TaskDisabledException, FinishedException, InputTargetChanged):
                     raise
                 except Exception as exc:
                     failed.append("返回章节主页")
@@ -424,6 +427,10 @@ class MapTradeTask(MapAutomationTaskBase):
 
         vision = Vision(self)
         navigator = Navigator(self, vision)
+        if "自动移动中魔法阵" in (navigator._walk_text(vision.capture()) or ""):
+            self.log_warning("跑商：仍在自动移动到魔法阵，请先停止移动并返回主页。")
+            self._save_diagnostic("trade_previous_walk")
+            return False
         with ProgressStore() as progress:
             progress.load()
             trader = Trader(self, vision, navigator, progress)
@@ -432,7 +439,9 @@ class MapTradeTask(MapAutomationTaskBase):
                 ("制作料理", "制作料理", trader.run_cooking),
                 ("卖", "卖", trader.run_sell),
             )
-            return self._run_phases(navigator, phases)
+            return self._run_phases(
+                navigator, phases, return_home=navigator.return_home_after_trade,
+            )
 
 
 class BD2MapTradeSellTestTask(BaseBD2Task):

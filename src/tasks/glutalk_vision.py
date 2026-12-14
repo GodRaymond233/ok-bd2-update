@@ -95,6 +95,7 @@ REPLY_EXCLUDE_KEYWORDS = (
 # The "X" at the right of the blue GLU TALK title bar, measured at
 # (2964,520,56,52) -> center (0.779, 0.253) on 3840x2160.
 CLOSE_RELATIVE_ROI = (0.72, 0.20, 0.84, 0.32)
+UNLOCK_CLOSE_ROI = (0.90, 0.53, 0.95, 0.60)
 
 CHOICE_KEYWORDS = ("选择", "选项", "确认", "确定", "下一步")
 DISMISS_KEYWORDS = ("点击画面即可返回", "关闭", "返回")
@@ -230,6 +231,17 @@ def _visual_close_button_point(frame) -> tuple[float, float] | None:
         return None
     _, rx, ry = max(matches)
     return (rx, ry)
+
+
+def unlock_close_point(boxes, width, height):
+    """部分插图在右侧中部显示关闭叉，OCR 也可能将它读成 C。"""
+    hits = [
+        point for box in boxes
+        if _norm(getattr(box, "name", "")) in ("x", "c", "关闭", "close")
+        and (point := _point(box, width, height)) is not None
+        and _inside(point, UNLOCK_CLOSE_ROI)
+    ]
+    return hits[0] if len(hits) == 1 else None
 
 
 def close_button_point(
@@ -731,7 +743,8 @@ def dialogue_decision(
                     _norm(getattr(box, "name", "")) == title
                     and point is not None and _inside(point, (.35, .25, .80, .48))
                 ):
-                    return TalkAction("dismiss_reward", point, label)
+                    # 标题只用于识别。点击奖励卡片及说明文字右下方的空白。
+                    return TalkAction("dismiss_reward", (0.86, 0.78), label)
             return None
     if "是否要进行相遇事件" in normalized:
         point, evidence = encounter_confirmation_point(boxes, width, height)
