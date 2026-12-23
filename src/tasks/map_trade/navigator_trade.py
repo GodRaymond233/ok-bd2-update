@@ -13,8 +13,12 @@ from src.tasks.map_trade.models import (
 from src.tasks.map_trade.navigator_constants import (
     BARGAIN_CONFIRM_POINT,
     BARGAIN_POINT,
+    BARGAIN_PROMPT_KEYWORD,
+    BARGAIN_PROMPT_TIMEOUT,
     BARGAIN_SHOP_CONFIRM_POPUP_KEYWORD,
     BARGAIN_SHOP_CONFIRM_STABLE_HITS,
+    BARGAIN_SHORTAGE_KEYWORD,
+    BARGAIN_SHORTAGE_MESSAGE,
     CHAPTER_HOME_POINT,
     CHAPTER_HOME_TEMPLATES,
     DISCOUNT_SHOP_BACK_POINT,
@@ -46,6 +50,10 @@ from src.tasks.map_trade.navigator_constants import (
     RETURN_HOME_TIMEOUT,
     SHOP_CLOSE_CLICK_INTERVAL,
     SHOP_CLOSE_CLICK_RETRIES,
+    STORY_CARD_MAX_RETRIES,
+    STORY_CARD_RETRY_CONSECUTIVE_FRAMES,
+    STORY_CARD_RETRY_WAIT_SECONDS,
+    TRADE_CARD_LEAVE_TIMEOUT,
 )
 from src.tasks.map_trade.trader_constants import (
     BUY_TO_SELL_SOLD_OUT_STABLE_HITS,
@@ -58,6 +66,8 @@ from src.tasks.map_trade.trader_constants import (
     SALE_OWNED_PATTERN,
 )
 from src.tasks.map_trade.vision import normalize_text
+from src.utils.network_spinner import network_spinner_visible
+from src.utils.user_action_hint import report_user_action
 
 
 class TradeNavigationMixin:
@@ -99,9 +109,9 @@ class TradeNavigationMixin:
         self.task.sleep(Q_SP6_BARGAIN_CLICK_DELAY)
         self.task.operate_click(*BARGAIN_POINT, after_sleep=0.0)
 
-        bargain_tip = "使用砍价技能后可享受商店折扣价"
-        if not self._wait_for_ocr_keywords((bargain_tip,), 10.0, "砍价说明"):
-            return NavigationResult(False, self.classify(), "未识别到砍价技能折扣说明")
+        blocked = self._wait_for_bargain_prompt()
+        if blocked:
+            return NavigationResult(False, self.classify(), blocked)
         self.task.operate_click(*BARGAIN_CONFIRM_POINT, after_sleep=0.0)
         if not self._wait_for_bargain_shop_confirmation():
             return NavigationResult(
@@ -326,9 +336,59 @@ class TradeNavigationMixin:
             )
             if result.success or result.state != ScreenState.CARD_MENU:
                 break
-        return result
+        if not result.success:
+            return result
+        badge = getattr(self, "_last_trade_card_badge", None)
+        if badge is None:
+            return result
+        return self._confirm_left_trade_card_menu(card_id, badge)
+
+    def _confirm_left_trade_card_menu(self, card_id: str, badge) -> NavigationResult:
+        """Confirm a trade card click leaves the cartridge menu; retry only on clean menu frames."""
+        started_at = monotonic()
+        end_at = started_at + TRADE_CARD_LEAVE_TIMEOUT
+        last_click_at = started_at
+        card_menu_hits = 0
+        retries = 0
+        while monotonic() <= end_at:
+            frame = self.vision.capture()
+            if frame is None or self._black_frame(frame):
+                return NavigationResult(True, ScreenState.LOADING, card_id)
+            if not self._card_menu_visible(frame):
+                return NavigationResult(True, ScreenState.UNKNOWN, card_id)
+            if network_spinner_visible(frame):
+                card_menu_hits = 0
+                last_click_at = max(last_click_at, monotonic())
+            else:
+                card_menu_hits += 1
+                if (
+                    retries < STORY_CARD_MAX_RETRIES
+                    and card_menu_hits >= STORY_CARD_RETRY_CONSECUTIVE_FRAMES
+                    and monotonic() - last_click_at >= STORY_CARD_RETRY_WAIT_SECONDS
+                ):
+                    reconfirmed = self._confirm_story_badge_before_click(frame, badge)
+                    if reconfirmed is None:
+                        return NavigationResult(
+                            False,
+                            ScreenState.CARD_MENU,
+                            f"{card_id}卡带补点前角标未确认，停止补点",
+                        )
+                    reconfirmed_frame, badge = reconfirmed
+                    self._status("跑商卡带补点", f"仍在卡带页，补点{card_id}")
+                    self.vision.click_client(
+                        badge.best.result.center, reconfirmed_frame.shape, after_sleep=0.0,
+                    )
+                    retries += 1
+                    last_click_at = monotonic()
+                    card_menu_hits = 0
+                    continue
+            self.task.sleep(0.5)
+        return NavigationResult(
+            False, ScreenState.CARD_MENU, f"{card_id}点击后仍停留在卡带页",
+        )
 
     def _click_trade_card_once(self, card_id: str, *, after_sleep: float) -> NavigationResult:
+        self._last_trade_card_badge = None
         located = self._locate_story_card(card_id)
         if isinstance(located, NavigationResult):
             return located
@@ -342,6 +402,7 @@ class TradeNavigationMixin:
                 f"剧情游戏卡{located.card.number}点击前角标复核失败，已停止点击",
             )
         badge_frame, badge = confirmed
+        self._last_trade_card_badge = badge
         result = badge.best.result
         self._status(
             f"剧情游戏卡{located.card.number}角标点击中心",
@@ -354,6 +415,30 @@ class TradeNavigationMixin:
         )
         self.vision.click_client(result.center, badge_frame.shape, after_sleep=after_sleep)
         return NavigationResult(True, ScreenState.CARD_MENU, card_id)
+
+    def _wait_for_bargain_prompt(self) -> str | None:
+        """Return ``None`` when the prompt is shown, otherwise why bargaining is blocked."""
+
+        end_at = monotonic() + BARGAIN_PROMPT_TIMEOUT
+        last_text = ""
+        while monotonic() <= end_at:
+            matched, text = self._ocr_keywords_in_frame(
+                self.vision.capture(), (BARGAIN_PROMPT_KEYWORD,), "砍价说明",
+            )
+            if matched:
+                return None
+            if BARGAIN_SHORTAGE_KEYWORD in normalize_text(self.vision.simplify(text)):
+                self._status("砍价说明", BARGAIN_SHORTAGE_MESSAGE)
+                report_user_action(
+                    self.task,
+                    "天赋特效药不足，无法砍价进入商店",
+                    "请补充天赋特效药后重试",
+                )
+                return BARGAIN_SHORTAGE_MESSAGE
+            last_text = text or last_text
+            self.task.sleep(0.5)
+        self.task.log_warning(f"跑商：砍价说明 OCR确认超时，OCR={last_text or '-'}。")
+        return "未识别到砍价技能折扣说明"
 
     def _wait_for_bargain_shop_confirmation(self, timeout: float | None = None) -> bool:
         """Wait until the discounted shop page is confirmed by stable OCR.
@@ -564,6 +649,14 @@ class TradeNavigationMixin:
             if state == ScreenState.HOME:
                 return NavigationResult(True, state)
         if state != ScreenState.SANDBOX:
+            if state == ScreenState.UNKNOWN:
+                detector = getattr(self, "_detect_game_session_interruption", None)
+                if callable(detector):
+                    interrupted = detector(self.vision.capture())
+                    if interrupted is not None:
+                        _kind, reason = interrupted
+                        report_user_action(self.task, reason)
+                        return NavigationResult(False, state, reason, retryable=False)
             return NavigationResult(
                 False,
                 state,

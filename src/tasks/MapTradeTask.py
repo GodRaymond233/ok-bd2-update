@@ -20,6 +20,7 @@ from src.tasks.map_trade.trader import Trader
 from src.tasks.map_trade.trader_constants import split_items
 from src.tasks.map_trade.trader_pricing import parse_sale_reserves
 from src.tasks.map_trade.vision import Vision
+from src.utils.user_action_hint import USER_ACTION_KEY, clear_user_action, report_user_action
 
 LEGACY_VISION_THRESHOLD_KEY = "跑图跑商识图阈值"
 LEGACY_OCR_THRESHOLD_KEY = "跑图跑商 OCR 阈值"
@@ -133,13 +134,18 @@ class MapAutomationTaskBase(BaseBD2Task):
             return "阈值必须是数字。"
         return None
 
+    def _latest_warning(self) -> str:
+        return str((getattr(self, "info", None) or {}).get("Warning") or "")
+
     def _run_phases(self, navigator, phases, *, return_home=None) -> bool:
         completed: list[str] = []
         failed: list[str] = []
+        reasons: list[str] = []
         partial_warnings: list[str] = []
         skipped: list[str] = []
         cancelled = False
         self.info_set("状态", f"{self.task_log_name}启动。")
+        clear_user_action(self)
         try:
             for name, config_key, action in phases:
                 if isinstance(config_key, (tuple, list, set)):
@@ -151,6 +157,7 @@ class MapAutomationTaskBase(BaseBD2Task):
                     continue
                 self.info_set("当前阶段", name)
                 self.log_info(f"{self.task_log_name}：开始{name}。")
+                previous_warning = self._latest_warning()
                 try:
                     result = action()
                     success = bool(getattr(result, "success", result))
@@ -162,6 +169,11 @@ class MapAutomationTaskBase(BaseBD2Task):
                     else:
                         (completed if success else failed).append(name)
                     if not success:
+                        # 下面的通用警告会覆盖阶段自己写的原因，先取出来。
+                        warning = self._latest_warning()
+                        reason = message or (warning if warning != previous_warning else "")
+                        if reason:
+                            reasons.append(reason)
                         self._save_diagnostic(f"{self.diagnostic_prefix}_{name}_failed")
                         if getattr(result, "partial", False):
                             partial_warnings.append(message)
@@ -204,6 +216,7 @@ class MapAutomationTaskBase(BaseBD2Task):
 
         self.info_set("完成", "、".join(completed) or "-")
         self.info_set("失败", "、".join(failed) or "-")
+        self.info_set("失败原因", "；".join(reasons) or "-")
         self.info_set("跳过", "、".join(skipped) or "-")
         if failed:
             if len(partial_warnings) == len(failed):
@@ -249,6 +262,8 @@ class MapTradeTask(MapAutomationTaskBase):
         "未出售商品",
         "完成",
         "失败",
+        USER_ACTION_KEY,
+        "失败原因",
         "跳过",
         "Log",
         "Warning",
@@ -428,6 +443,11 @@ class MapTradeTask(MapAutomationTaskBase):
         vision = Vision(self)
         navigator = Navigator(self, vision)
         if "自动移动中魔法阵" in (navigator._walk_text(vision.capture()) or ""):
+            report_user_action(
+                self,
+                "角色仍在自动移动到魔法阵",
+                "请先停止移动并返回主页后重试",
+            )
             self.log_warning("跑商：仍在自动移动到魔法阵，请先停止移动并返回主页。")
             self._save_diagnostic("trade_previous_walk")
             return False

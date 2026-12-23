@@ -75,6 +75,8 @@ from src.tasks.map_trade.models import (
 )
 from src.tasks.map_trade.vision import parse_used_limit
 from src.utils.image_utils import relative_roi_frame
+from src.utils.network_spinner import network_spinner_visible, wait_network_idle
+from src.utils.user_action_hint import report_user_action
 
 
 class SkillExecutionMixin:
@@ -809,6 +811,11 @@ class SkillExecutionMixin:
                 self._report_icon_detection(action, detection)
                 reason = detection.reason or "无详情"
                 reasons.append(f"{icon.name}={detection.state.value}（{reason}）")
+            report_user_action(
+                self.task,
+                "地图采集技能栏部分识别",
+                "请检查技能栏透明度及当前技能组配置",
+            )
             log_failure("地图采集：技能栏部分识别，请检查透明度及技能组：" + "，".join(reasons))
             try:
                 self.task.save_frame("collection_skill_menu_unconfirmed", frame)
@@ -1161,10 +1168,19 @@ class SkillExecutionMixin:
             search_action.icon,
             require_stable=True,
         )
+        if network_spinner_visible(frame):
+            # Search is free, so a stuck spinner only delays it.
+            self._wait_network_idle("探查")
+            frame, detection = self._detect_action_icon(search_action.icon, require_stable=True)
         self._report_icon_detection(search_action, detection)
         can_click_search = detection.state is ActionIconState.AVAILABLE and detection.stable
         if not can_click_search:
             if detection.state is ActionIconState.ABSENT:
+                report_user_action(
+                    self.task,
+                    "未配置1号槽探查技能",
+                    "请在1号槽配置探查技能后重新运行",
+                )
                 message = "未识别到1号槽探查，请配置探查后重新运行"
             elif not detection.stable:
                 message = "探查图标未达到跨帧稳定确认"
@@ -1187,6 +1203,7 @@ class SkillExecutionMixin:
                     "探查点击后未确认执行反馈："
                     f"ratio={feedback.ratio:.3f}, text={feedback.text or '-'}"
                 ),
+                review_required=True,
             )
         self._wait_after_feedback_match(search_action, feedback)
         end_at = monotonic() + SEARCH_COUNTDOWN_TIMEOUT
@@ -1206,6 +1223,7 @@ class SkillExecutionMixin:
         return SkillExecutionResult(
             False,
             message="探查点击后未确认有效倒计时",
+            review_required=True,
         )
 
     def _use_actions(
@@ -1316,12 +1334,31 @@ class SkillExecutionMixin:
             return failure
         return self._verify_dispatched_action(action, prepared, card_id=card_id, map_role=map_role)
 
-    def _verify_dispatched_action(self, action, prepared, *, card_id, map_role):
+    def _wait_network_idle(self, name):
+        idle = wait_network_idle(self.vision.capture, self.task.sleep)
+        if idle is not None:
+            self._status("网络等待", f"{name}：请求转圈{'已结束' if idle else '等待超时'}")
+        return idle
+
+    def _read_dispatched_feedback(self, action):
+        """Read the outcome; with none visible, let an in-flight request finish and reread."""
         feedback = self._read_action_feedback(action)
+        in_flight = None
+        if feedback.outcome is None and not getattr(self, "_in_retreat_suppression", False):
+            in_flight = self._wait_network_idle(action.name)
+            if in_flight:
+                feedback = self._read_action_feedback(action)
         self._wait_after_feedback_match(action, feedback)
+        return feedback, in_flight is not None
+
+    def _verify_dispatched_action(self, action, prepared, *, card_id, map_role):
+        feedback, in_flight = self._read_dispatched_feedback(action)
         result = self._verify_clicked_action(
             action, prepared, feedback, card_id=card_id, map_role=map_role,
         )
+        if in_flight:
+            # A request was seen after the press, so the press may have been sent.
+            return replace(result, press_again=False)
         if (action is SUPPRESS_ACTION and result.press_again
                 and not getattr(self, "_in_retreat_suppression", False)):
             return self._retry_missed_suppression(prepared, result, card_id, map_role)
@@ -1359,8 +1396,7 @@ class SkillExecutionMixin:
         if stop is not None:
             return replace(stop, press_again=False)
         self._status("压制补点", "已在同一战斗区域补点一次，等待结果")
-        feedback = self._read_action_feedback(SUPPRESS_ACTION)
-        self._wait_after_feedback_match(SUPPRESS_ACTION, feedback)
+        feedback, _in_flight = self._read_dispatched_feedback(SUPPRESS_ACTION)
         result = self._verify_clicked_action(SUPPRESS_ACTION, retry, feedback, **kwargs)
         return replace(result, press_again=False)
 
@@ -1672,6 +1708,17 @@ class SkillExecutionMixin:
             fresh = self.action_icons.detect(frame, action.icon)
             if recovered or not self._action_detection_is_stable(detection, fresh):
                 return SkillExecutionResult(False, message="点击前现场变化", press_again=True)
+        if network_spinner_visible(frame):
+            idle = self._wait_network_idle(action.name) is not False
+            return SkillExecutionResult(
+                False,
+                message=(
+                    f"网络请求结束后重新准备{action.name}" if idle
+                    else f"网络请求未结束，未点击{action.name}"
+                ),
+                press_again=idle and not suppression_retry,
+                review_required=not idle or suppression_retry,
+            )
         if retrying:
             if action is ABSORB_ACTION and (
                 self._read_search_countdown(frame) or 0
@@ -2416,6 +2463,7 @@ class SkillExecutionMixin:
                 if isinstance(started, SkillExecutionResult):
                     return SkillExecutionResult(
                         False, message=f"吸收前重新探查失败，未点击吸收：{started.message}",
+                        review_required=started.review_required,
                     )
                 return SkillExecutionResult(
                     False, message="探查已重新施放，重新准备吸收", press_again=True,
@@ -2491,6 +2539,7 @@ class SkillExecutionMixin:
         started = self._start_search(card_id=card_id, map_role=map_role)
         if not isinstance(started, SkillExecutionResult):
             return started
+        self.task.log_warning(f"地图采集：首次探查未确认，复核后再试一次：{started.message}")
         self.task.sleep(1.0)
         if self._search_running():
             return None

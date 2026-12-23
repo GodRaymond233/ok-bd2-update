@@ -26,11 +26,6 @@ SETTLEMENT_ENTRY_REFERENCE_POINT = (165, 260)
 BACK_POINT = (0.09, 0.046)
 TITLE_ROI = (0.07, 0.005, 0.26, 0.065)
 TOP_BAR_ROI = (0.45, 0.018, 0.90, 0.072)
-ALLOWED_BALANCE_CAP_PAIRS = ((90, 120), (180, 60))
-RICE_FREE_CAPS, TORCH_FREE_CAPS = zip(*ALLOWED_BALANCE_CAP_PAIRS)
-FREE_BALANCE_RE = re.compile(
-    r"([0-9][0-9,.]*)/(" + "|".join(map(str, RICE_FREE_CAPS + TORCH_FREE_CAPS)) + r")(?![0-9])"
-)
 ROW_LABEL_ROI = (0.09, 0.09, 0.38, 0.90)
 
 ROW_HUNT = "狩猎场"
@@ -80,6 +75,10 @@ TITLE_KEYWORD = "每日结算"
 
 _AMOUNT_RE = re.compile(r"^([0-9][0-9,]*)$")
 _PAIR_RE = re.compile(r"^([0-9][0-9,]*)/([0-9][0-9,]*)$")
+# 顶部资源栏的「当前/上限」：上限随版本/活动变化（180/60、90/120…），不写死取值，
+# 只排除截断或粘连造成的不可能分母（0/0、180/1、180/1806）。
+_TOP_BAR_PAIR_RE = re.compile(r"([0-9][0-9,.]*)/([0-9][0-9,.]*)")
+_FREE_CAP_RANGE = range(30, 1000)
 _COUNT_RE = re.compile(r"^([0-9]+|o)(?:次|회|回)$")
 # 「10次」在缩放帧里常被读成「105」：次字右半像 5，粘在数字后面。
 _COUNT_MERGED_RE = re.compile(r"^([0-9]+)5$")
@@ -92,6 +91,15 @@ def parse_amount(text) -> int | None:
     if not match:
         return None
     return int(match.group(1).replace(",", ""))
+
+
+def free_resource_pairs(text: str) -> list[tuple[int, int]]:
+    """Return ``(当前值, 起始位置)`` for each plausible ``当前/上限`` pair, left to right."""
+    return [
+        (int(re.sub(r"[,.]", "", match[1])), match.start())
+        for match in _TOP_BAR_PAIR_RE.finditer(text)
+        if int(re.sub(r"[,.]", "", match[2])) in _FREE_CAP_RANGE
+    ]
 
 
 def clean_sublabel(text: str) -> str:
@@ -407,9 +415,8 @@ class SettlementScreen:
                    and int(match[1].replace(",", "")) > 0}
         return amounts.pop() if len(amounts) == 1 else None
 
-    def resource_balances(self):
-        if top_banner_present(self.frame) or self.modal_page:
-            return None
+    def _top_bar_labels(self):
+        # 同一框内的两组余额用空格分隔，整页文字归一化会把分母和下一组分子粘在一起。
         left, top, right, bottom = TOP_BAR_ROI
         labels = []
         for box in self.boxes:
@@ -417,34 +424,34 @@ class SettlementScreen:
             y = (box.y + box.height / 2) / self.height
             if left < x < right and top < y < bottom:
                 text = re.sub(r"\s*/\s*", "/", box.name.replace("／", "/"))
-                labels.append((text, x, y))
-        labels.sort(key=lambda label: label[1])
-        rice_hits, torch_hits = [], []
+                labels.append((text, x))
+        return sorted(labels, key=lambda label: label[1])
+
+    def resource_balances(self):
+        if top_banner_present(self.frame) or self.modal_page:
+            return None
+        labels = self._top_bar_labels()
+        pairs = []
         base = []
-        for index, (text, x, _) in enumerate(labels):
-            for match in FREE_BALANCE_RE.finditer(text):
-                cap = int(match[2])
-                hits = rice_hits if cap in RICE_FREE_CAPS else torch_hits
-                hits.append((int(re.sub(r"[,.]", "", match[1])), cap, x, index, match.start()))
+        for text, x in labels:
+            for current, start in free_resource_pairs(text):
                 # OCR may merge the medicine count with the rice capsule.
-                if cap in RICE_FREE_CAPS and match.start():
-                    number = parse_amount(text[:match.start()].replace(".", ","))
+                if start and not pairs:
+                    number = parse_amount(text[:start].replace(".", ","))
                     if number is not None:
                         base.append(number)
-        if len(rice_hits) != 1 or len(torch_hits) != 1:
+                # 当前值可以高于上限（如 210/180），不拿上限限制当前值。
+                pairs.append((current, x))
+        if len(pairs) != 2:
             return None
-        rice, rice_cap, rice_x, rice_box, rice_pos = rice_hits[0]
-        torch, torch_cap, torch_x, torch_box, torch_pos = torch_hits[0]
-        if (rice_cap, torch_cap) not in ALLOWED_BALANCE_CAP_PAIRS:
-            return None
-        if not (rice_x < torch_x or (rice_box == torch_box and rice_pos < torch_pos)):
-            return None
-        for text, x, _ in labels:
-            if x < rice_x and "/" not in text and ":" not in text:
+        # 资源栏从左到右固定是 米饭、火把；按位置认，不按上限认。
+        rice, torch = pairs
+        for text, x in labels:
+            if x < rice[1] and "/" not in text and ":" not in text:
                 number = parse_amount(text.replace(".", ","))
                 if number is not None:
                     base.append(number)
-        result = {"rice": rice, "torch": torch}
+        result = {"rice": rice[0], "torch": torch[0]}
         if len(base) == 1:
             result["base"] = base[0]
         return result
@@ -454,9 +461,12 @@ class SettlementScreen:
         return (values["rice"], values["torch"]) if values is not None else None
 
     def torch_balance(self):
-        pairs = [pair[0] for text, _, _ in self.labels_in(TOP_BAR_ROI)
-                 if (pair := parse_balance_pair(text)) is not None and pair[1] in TORCH_FREE_CAPS]
-        return pairs[0] if len(pairs) == 1 else None
+        pairs = [
+            current
+            for text, _ in self._top_bar_labels()
+            for current, _ in free_resource_pairs(text)
+        ]
+        return pairs[1] if len(pairs) == 2 else None
 
     @property
     def modal_name(self):
@@ -534,12 +544,10 @@ class SettlementScreen:
                 self.labels_in((0.835, 0.025, 0.94, 0.065)), key=lambda item: item[1]
             )
         )
-        caps = TORCH_FREE_CAPS if row == ROW_STONE else RICE_FREE_CAPS
-        allowed = "|".join(map(str, caps))
-        m = re.fullmatch(rf"(\d+)/(?:{allowed})[|丨]?[+]([\d,]+(?:\.\d+)?[km]?)", value)
-        if not m:
+        m = re.fullmatch(r"(\d+)/(\d+)[|丨]?[+]([\d,]+(?:\.\d+)?[km]?)", value)
+        if not m or int(m[2]) not in _FREE_CAP_RANGE:
             return None
-        reserve = m[2].replace(",", "")
+        reserve = m[3].replace(",", "")
         factor = {"k": 1000, "m": 1000000}.get(reserve[-1], 1)
         return int(m[1]), round(float(reserve.rstrip("km")) * factor)
 

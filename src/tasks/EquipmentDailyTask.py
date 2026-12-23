@@ -122,6 +122,15 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             if digits:
                 screen = EquipmentScreen(frame, [*boxes, *digits])
             return screen
+        if screen.inventory is None and (
+            screen.selection_page is not None or screen.selected_items is not None
+        ):
+            header = self.ocr(
+                x=0.10, y=0.01, to_x=0.31, to_y=0.10,
+                frame=frame, threshold=0.55, name="装备数量标题复核",
+            )
+            boxes = [*boxes, *header]
+            screen = EquipmentScreen(frame, boxes)
         if (screen.inventory is not None and screen.selected_items is not None
                 and not screen.selection_page):
             prompt = self.ocr(
@@ -297,7 +306,10 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             scrolled = True
             screen = self._read_equipment()
             if not is_expected_page(screen):
-                return None
+                self.sleep(0.35)
+                screen = self._read_equipment()
+                if not is_expected_page(screen):
+                    return None
             current = self._grid_sample(screen.frame)
             if float(np.abs(current - previous).mean()) < 0.7:
                 stable_frames += 1
@@ -715,13 +727,25 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             self.info_set(ENHANCE_MODE, "强化设置或报价未确认，未提交")
             self._cancel_enhancement()
             return False
-        screen = self._read_equipment()
-        quote = screen.enhance_quote(count, cap)
+        expected = dialog.enhance_quote(count, cap)
+        for reread in range(3):
+            if reread:
+                self.sleep(0.4)
+            screen = self._read_equipment()
+            quote = screen.enhance_quote(count, cap)
+            if quote:
+                break
+        # 弹窗上的粒子特效会让按钮识别框抖动约 1 像素；余额和报价仍须完全一致。
         if (
             not quote
-            or quote != dialog.enhance_quote(count, cap)
+            or quote[:2] != expected[:2]
+            or max(abs(a - b) for a, b in zip(quote[2], expected[2])) > 0.01
             or equipment_daily_cycle() != cycle
         ):
+            self.info_set(
+                ENHANCE_MODE,
+                f"提交前复核未通过，未提交；首次（余额, 报价, 按钮）={expected}，复核={quote}",
+            )
             self._cancel_enhancement()
             return False
         gold, cost, point = quote

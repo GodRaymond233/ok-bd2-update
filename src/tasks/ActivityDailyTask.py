@@ -21,6 +21,7 @@ from src.utils.activity_screen import (
     MODES,
     QUICK_BATTLE_STEP,
     QUICK_BUTTON_BOUNDS,
+    QUICK_BUTTON_TEXT_BOUNDS,
     QUICK_ONLY,
     STAGE_LIST,
     STAGES,
@@ -29,6 +30,7 @@ from src.utils.activity_screen import (
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import crop_relative
 from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.user_action_hint import report_user_action
 
 STAGE_ROW_SPACING = 0.0915
 STAGE_ROW_OFFSETS = (0.0, -0.006, 0.006, -0.012, 0.012)
@@ -94,7 +96,8 @@ class ActivityDailyTask(BaseBD2Task):
                            unknown_limit=10):
         """Retry a stable source control; after leaving it, only observe the transition."""
         started = monotonic()
-        deadline = started + (60 if view.loading else (10 if budget is None else budget))
+        first_budget = 10 if budget is None else budget
+        deadline = started + (60 if view.loading else first_budget)
         stable_since = unknown_since = last_point = None
         last_click = None
         attempts = target_frames = 0
@@ -126,7 +129,9 @@ class ActivityDailyTask(BaseBD2Task):
                     except InputTargetChanged as error:
                         if not retry.allow(error):
                             raise
+                        # An unsent click used none of the budget; retry.allow bounds the repeats.
                         stable_since = last_point = None
+                        deadline = max(deadline, monotonic() + first_budget)
                     else:
                         if not attempts and budget is None:
                             deadline = monotonic() + 60
@@ -151,7 +156,7 @@ class ActivityDailyTask(BaseBD2Task):
         self.info_set("活动战斗入口", f"{name}：加载或页面切换超时")
         return None
 
-    def _region(self, view, bounds, name):
+    def _region(self, view, bounds, name, threshold=0.55):
         x, y, to_x, to_y = bounds
         boxes = self.ocr(
             x=x,
@@ -159,7 +164,7 @@ class ActivityDailyTask(BaseBD2Task):
             to_x=to_x,
             to_y=to_y,
             frame=view.frame,
-            threshold=0.55,
+            threshold=threshold,
             name=name,
         )
         return ActivityScreen(view.frame, boxes)
@@ -420,15 +425,25 @@ class ActivityDailyTask(BaseBD2Task):
 
     def _quick_stage(self, target):
         previous_button = None
+        unread = ""
 
         def stable(view):
-            nonlocal previous_button
+            nonlocal previous_button, unread
             button = None
             if view.stage_page == target:
                 button = (
                     view.quick_button()
                     or self._region(view, QUICK_BUTTON_BOUNDS, "活动快速战斗按钮").quick_button()
                 )
+                if button is None:
+                    narrow = self._region(
+                        view, QUICK_BUTTON_TEXT_BOUNDS, "活动快速战斗文字复核", threshold=0.45,
+                    )
+                    button = narrow.quick_button()
+                    if button is None:
+                        unread = f"按钮未读出，文字={[text for text, _ in narrow.labels]}"
+            else:
+                unread = f"关卡页={view.stage_page}，目标={target}"
             confirmed = (
                 button is not None
                 and previous_button is not None
@@ -438,7 +453,10 @@ class ActivityDailyTask(BaseBD2Task):
             return confirmed
 
         view = self._wait_activity(stable, timeout=4)
-        return (view, previous_button) if view else None
+        if view is None:
+            self.info_set("活动速战复核", unread or "按钮状态未连续两帧一致")
+            return None
+        return view, previous_button
 
     def _battle_dialog(self, target, point):
         self.operate_click(*point, name="打开活动快速战斗", after_sleep=0.65)
@@ -461,14 +479,16 @@ class ActivityDailyTask(BaseBD2Task):
             return False
         expected = (before - amount, capacity)
         matching_frames = result_frames = clicks = 0
-        deadline = monotonic() + 16
+        deadline = self._active_time(monotonic) + 16
         submitted_cycle = evidence.get("cycle", _activity_cycle())
         retry = UnsentInputRetry()
 
         def relocate():
-            return self._read_activity().result[1] if monotonic() < deadline else None
+            if self._active_time(monotonic) >= deadline:
+                return None
+            return self._read_activity().result[1]
 
-        while monotonic() < deadline:
+        while self._active_time(monotonic) < deadline:
             if _activity_cycle() != submitted_cycle:
                 return False
             view = self._read_activity()
@@ -902,6 +922,11 @@ class ActivityDailyTask(BaseBD2Task):
                     challenge_15_cleared = True
                 self.info_set("活动找关", f"{mode}{stage}关不可速战，继续找下一档")
         if challenge_15_cleared:
+            report_user_action(
+                self,
+                "挑战战斗15关已通关但未满三星（未解锁快速战斗）",
+                "请手动补齐挑战目标后重试",
+            )
             return self._defer(
                 "挑战战斗15关已通关但未满三星（未解锁快速战斗），"
                 "且其余 15/10/5 关均不可速战，请手动补齐挑战目标",
@@ -1053,9 +1078,13 @@ class ActivityDailyTask(BaseBD2Task):
         current = selected or self._read_activity()
         for mode in ("普通战斗", "挑战战斗"):
             menu = self._back_to_menu(current)
-            page = self._open_mode(menu, mode) if menu else None
-            if not page or self._ap(page) != ap:
-                return self._stop(f"{mode}列表或免费活动AP未通过复核")
+            if not menu:
+                return self._stop(f"未能退出活动战斗列表，未检查{mode}")
+            page = self._open_mode(menu, mode)
+            if not page:
+                return self._stop(f"未能打开{mode}列表")
+            if self._ap(page) != ap:
+                return self._stop(f"{mode}列表的活动AP发生变化或读数不明")
             status, current = self._frontier(page)
             if status == "frontier":
                 if not self._advance(current, ap, cycle):
@@ -1078,6 +1107,11 @@ class ActivityDailyTask(BaseBD2Task):
             if enabled:
                 return self._fight(final_view, point, ap, cycle)
             if getattr(final_view, "cleared_stage", False):
+                report_user_action(
+                    self,
+                    "挑战战斗15关已通关但未满三星（未解锁快速战斗）",
+                    "请手动补齐挑战目标后重试",
+                )
                 return self._defer(
                     "挑战战斗15关已通关但未满三星（未解锁快速战斗），请手动补齐挑战目标",
                     step=ADVANCE_STEP,

@@ -60,6 +60,7 @@ from src.tasks.map_trade.navigator_constants import (
     AUTO_MOVE_IDLE_READS,
     FIELD_HUD_CONFIRMATION_GRACE_SECONDS,
     FIELD_MAP_CLOSE_TIMEOUT,
+    GAME_SESSION_INTERRUPTED_STABLE_HITS,
     HAND_TEMPLATE,
     HUNTING_GROUND_NAV_ENTRY,
     MAP_PAGE_MODE_STABLE_HITS,
@@ -108,6 +109,9 @@ from src.tasks.map_trade.navigator_constants import (
     SANDBOX_TELEPORT_SKILL_POLL_INTERVAL,
     SANDBOX_TELEPORT_SKILL_TEMPLATE,
     SANDBOX_TELEPORT_SKILL_TIMEOUT,
+    STORY_CARD_MAX_RETRIES,
+    STORY_CARD_RETRY_CONSECUTIVE_FRAMES,
+    STORY_CARD_RETRY_WAIT_SECONDS,
     TELEPORT_DESTINATION_ATTEMPTS,
     TELEPORT_DESTINATION_CANDIDATES,
     TELEPORT_GENERATION_OCR_INTERVAL,
@@ -143,6 +147,8 @@ from src.tasks.map_trade.navigator_constants import (
 from src.tasks.map_trade.vision import normalize_text
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import masked_zncc
+from src.utils.network_spinner import network_spinner_visible
+from src.utils.user_action_hint import report_user_action
 
 FIELD_NAV_MENU_REFERENCE_POINT = (288, 112)
 # 战斗区编号可能读成希腊字母 Ι 或罗马数字，须在通用文本过滤前保留编号。
@@ -387,6 +393,8 @@ class SandboxNavigationMixin:
         target_number: int,
         timeout: float | None = None,
         interval: float = 0.5,
+        *,
+        retry_card_menu=None,
     ) -> NavigationResult:
         return self._wait_for_field_hud(
             timeout=self._loading_timeout() if timeout is None else float(timeout),
@@ -394,6 +402,7 @@ class SandboxNavigationMixin:
             success_message=f"Q_sp{target_number}",
             failure_message=f"剧情游戏卡{target_number}入场确认超时",
             handle_intermediate=True,
+            retry_card_menu=retry_card_menu,
         )
 
     def _wait_for_current_sandbox(
@@ -2503,6 +2512,7 @@ class SandboxNavigationMixin:
         failure_message: str,
         handle_intermediate: bool = False,
         retreat_field_battle: bool = False,
+        retry_card_menu=None,
     ) -> NavigationResult:
         """通过连续箱庭 HUD 画面确认入场，不依赖玩家的技能分组。
 
@@ -2516,6 +2526,12 @@ class SandboxNavigationMixin:
         hits = 0
         last_state = ScreenState.UNKNOWN
         confirmation_extended = False
+        saw_loading = False
+        card_menu_hits = 0
+        card_menu_retries = 0
+        last_card_click_at = started_at
+        interrupted_hits = 0
+        last_interrupted_kind = ""
         while True:
             if monotonic() > end_at:
                 if not hits or confirmation_extended:
@@ -2545,17 +2561,48 @@ class SandboxNavigationMixin:
                 if loading
                 else self.classify(frame)
             )
+            if loading or last_state == ScreenState.LOADING:
+                saw_loading = True
+                card_menu_hits = 0
+            elif last_state != ScreenState.CARD_MENU:
+                card_menu_hits = 0
             self._status("导航状态", last_state.value)
             if retreat_field_battle and last_state == ScreenState.UNKNOWN and frame is not None:
                 recovered = self._recover_navigation_battle(frame)
                 if recovered is not None:
                     return recovered
             if last_state == ScreenState.SANDBOX:
+                interrupted_hits = 0
+                last_interrupted_kind = ""
                 hits += 1
                 if hits >= TRADE_CARD_SANDBOX_HITS:
                     return NavigationResult(True, last_state, success_message)
             else:
                 hits = 0
+                interrupted = None
+                if last_state == ScreenState.UNKNOWN and not loading and frame is not None:
+                    detector = getattr(self, "_detect_game_session_interruption", None)
+                    if callable(detector):
+                        interrupted = detector(frame)
+                if interrupted is not None:
+                    kind, reason = interrupted
+                    interrupted_hits = (
+                        interrupted_hits + 1 if kind == last_interrupted_kind else 1
+                    )
+                    last_interrupted_kind = kind
+                    if interrupted_hits >= GAME_SESSION_INTERRUPTED_STABLE_HITS:
+                        report_user_action(self.task, reason)
+                        return NavigationResult(
+                            False,
+                            ScreenState.UNKNOWN,
+                            f"{failure_message}；{reason}",
+                            retryable=False,
+                        )
+                    if interval > 0:
+                        self.task.sleep(interval)
+                    continue
+                interrupted_hits = 0
+                last_interrupted_kind = ""
                 if (
                     last_state != ScreenState.LOADING
                     and frame is not None
@@ -2563,6 +2610,30 @@ class SandboxNavigationMixin:
                 ):
                     end_at = min(max(end_at, monotonic() + stall), walk_cap)
                 if handle_intermediate and last_state != ScreenState.LOADING:
+                    if retry_card_menu is not None and last_state == ScreenState.CARD_MENU:
+                        if frame is not None and network_spinner_visible(frame):
+                            card_menu_hits = 0
+                            last_card_click_at = max(last_card_click_at, monotonic())
+                        elif not saw_loading and frame is not None:
+                            card_menu_hits += 1
+                            if (
+                                card_menu_retries < STORY_CARD_MAX_RETRIES
+                                and card_menu_hits >= STORY_CARD_RETRY_CONSECUTIVE_FRAMES
+                                and monotonic() - last_card_click_at
+                                >= STORY_CARD_RETRY_WAIT_SECONDS
+                            ):
+                                retried = retry_card_menu(frame)
+                                if retried is None:
+                                    return NavigationResult(
+                                        False,
+                                        ScreenState.CARD_MENU,
+                                        f"{failure_message}；卡带补点前角标未确认，停止补点",
+                                    )
+                                if retried:
+                                    card_menu_retries += 1
+                                    last_card_click_at = monotonic()
+                                    card_menu_hits = 0
+                                    continue
                     if self._handle_story_card_intermediate(frame):
                         continue
                     remaining = max(0.0, end_at - monotonic())
@@ -2660,6 +2731,11 @@ class SandboxNavigationMixin:
                 if walk_state == "inventory_full":
                     self._click_auto_move_dialog_button(frame, "确认")
                     message = "消耗品背包已满，无法进入战斗区域；请清理背包后重新运行"
+                    report_user_action(
+                        self.task,
+                        "消耗品背包已满，无法进入战斗区域",
+                        "请清理消耗品背包后重新运行",
+                    )
                     self._status("导航状态", message)
                     self.task.log_warning(message)
                     raise RuntimeError(message)
@@ -3164,7 +3240,24 @@ class SandboxNavigationMixin:
         )
 
     def _open_field_map(self) -> str | None:
-        """Open the field's area map (as M does); return its header text."""
+        """Open the field's area map; supplement one unanswered click."""
+        header = self._request_field_map()
+        if header is None and self._field_map_unopened():
+            self._status("区域地图", "首次点击后仍在原场景，补点小地图一次")
+            header = self._request_field_map()
+        return header
+
+    def _field_map_unopened(self) -> bool:
+        """Require positive field evidence, so loading, battle or any map page blocks a retry."""
+        frame = self.vision.capture()
+        return (
+            not self._black_frame(frame)
+            and self._optional_match(frame, MINIMAP_SMALL_TEMPLATE) is not None
+            and self._detect_map_page_mode(frame).mode == MapPageMode.UNKNOWN
+            and not self._field_battle_visible(frame)
+        )
+
+    def _request_field_map(self) -> str | None:
         self.task.operate_click(
             MINIMAP_CENTER_REFERENCE[0] / 1920,
             MINIMAP_CENTER_REFERENCE[1] / 1080,

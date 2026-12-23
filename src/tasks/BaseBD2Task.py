@@ -15,6 +15,7 @@ from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.task.exceptions import FinishedException, TaskDisabledException
 from PIL import Image
 
+from src.compat.windows_graphics import WGC_MIN_CAPTURE_SIZE
 from src.diagnostics.runtime import (
     FAILURE_FRAME_SUFFIXES,
     capture_failure_frame,
@@ -84,9 +85,15 @@ from src.utils.image_utils import (
     template_match_response,
     to_gray,
 )
+from src.utils.network_spinner import (
+    NETWORK_IDLE_FRAMES,
+    NETWORK_IDLE_TIMEOUT,
+    network_spinner_visible,
+)
 from src.utils.ocr_utils import normalize_ocr_text
 from src.utils.repeated_action import RepeatedAction
 from src.utils.template_resolution import offline_template_scale
+from src.utils.user_action_hint import report_user_action
 
 logger = Logger.get_logger(__name__)
 _BACKGROUND_HOME_TASK = ContextVar("bd2_background_home_task", default=None)
@@ -94,6 +101,8 @@ PROBE_OUTPUT_DIR = Path("probe_outputs")
 GREEN_MASK_TOLERANCE = 0
 CARTRIDGE_RECENT_ENTRY_POINT = (0.7875, 0.9111111111111111)
 RECENT_CARTRIDGE_SPECIAL_PAGE_SECONDS = 3.0
+# Observe home this long before each repeat; the second gap outlasts a slow request.
+RECENT_ENTRY_LOST_PAUSES = (2.0, 12.0)
 RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS = 3
 FIEND_HUNT_REWARD_TITLE = "魔兽追踪者赛季奖励"
 FIEND_HUNT_REWARD_DISMISS_TEXT = "奖励已发放至背包"
@@ -114,6 +123,8 @@ OVERLAY_CLEAR_FRAMES = 2
 
 # 场景界面「房子 + H」返回控件单次调用最多点几次（点完由下一轮 _home_scan 复核）。
 SCENE_HOME_MAX_CLICKS = 3
+# 签到卡点击后等待画面变化的时间；超过后最多补点一次。
+LOGIN_CALENDAR_RESPONSE_SECONDS = 2.0
 NEWS_PAGE_BACK_MAX_CLICKS = 3
 
 # back_return_bar_arrow.png 是整条左上古返回条（218x76 @1080p），
@@ -336,7 +347,10 @@ class BaseBD2Task(BaseTask):
         else:
             raise FrameContextUnstable("截图期间游戏窗口或输入环境反复变化，未取得可用游戏画面。")
         if frame is None:
-            raise GameFrameUnavailable("未能从 BD2 截取画面。")
+            message = self._missing_frame_message()
+            if "小于最低要求" in message:
+                report_user_action(self, message)
+            raise GameFrameUnavailable(message)
 
         observe_frame(self, frame)
         scene = getattr(self.executor, "scene", None)
@@ -349,6 +363,21 @@ class BaseBD2Task(BaseTask):
         if screenshot_name:
             self.save_frame(screenshot_name, frame)
         return frame
+
+    def _missing_frame_message(self) -> str:
+        """Name an undersized client area, because WGC refuses it until it is restored."""
+        message = "未能从 BD2 截取画面。"
+        window = getattr(getattr(self.executor, "device_manager", None), "hwnd_window", None)
+        width, height = getattr(window, "width", 0), getattr(window, "height", 0)
+        if not all(type(value) is int and value > 0 for value in (width, height)):
+            return message
+        min_width, min_height = WGC_MIN_CAPTURE_SIZE
+        if width >= min_width and height >= min_height:
+            return message
+        return (
+            f"{message}游戏画面当前为 {width}×{height}，小于最低要求 {min_width}×{min_height}。"
+            "请把游戏窗口恢复到 1920×1080 后重新开始任务。"
+        )
 
     def _input_target_context(self):
         interaction = getattr(self.executor, "interaction", None)
@@ -1390,6 +1419,7 @@ class BaseBD2Task(BaseTask):
         self._pending_home_pvp_result = None
         self._login_calendar_clicked_at = None
         self._login_calendar_before_click = None
+        self._login_calendar_retried = False
         self._login_calendar_unlocated_since = None
         self._home_modal_retry = None
         self._home_modal_input_retry = None
@@ -1513,7 +1543,9 @@ class BaseBD2Task(BaseTask):
                 ):
                     raise
                 if not interrupted:
-                    self.info_set("输入状态", "鼠标或焦点变化，等待稳定后重新核对目标")
+                    self.info_set(
+                        "输入状态", f"鼠标或焦点变化（{error.detail}），等待稳定后重新核对目标",
+                    )
                 interrupted = True
                 interaction.wait_for_pointer_settle(self._wait_for_input)
                 if relocate_on_interrupt:
@@ -1607,6 +1639,9 @@ class BaseBD2Task(BaseTask):
             )
         except Exception:
             click_log = f"{name or action_name}: target={x!r},{y!r}"
+        delivery = getattr(interaction, "last_click_delivery", "")
+        if isinstance(delivery, str) and delivery:
+            click_log += f"；{delivery}"
         self.info_set("鼠标点击", click_log)
         if require_fresh_target:
             self.info_set("输入投递", f"{click_log}；调用已返回，等待游戏结果确认")
@@ -1913,11 +1948,15 @@ class BaseBD2Task(BaseTask):
         bbox = modal_panel_bbox(frame)
         if clicked_at is not None:
             before = self._login_calendar_before_click
-            if not before.panel_changed(before.sample_panel(frame, bbox)):
-                if now - clicked_at < 1.0:
+            changed = before.panel_changed(before.sample_panel(frame, bbox))
+            if not changed:
+                if now - clicked_at < LOGIN_CALENDAR_RESPONSE_SECONDS:
                     return True
-                self._save_flow_diagnostic("home_modal_stuck")
-                raise HomeModalStuck(f"{context}：签到卡点击后画面未变化，请手动检查。")
+                # 点击可能被游戏漏掉。只有新画面仍读到同一类签到卡时才重新定位并补点一次。
+                if not calendar or getattr(self, "_login_calendar_retried", False):
+                    self._save_flow_diagnostic("home_modal_stuck")
+                    raise HomeModalStuck(f"{context}：签到卡点击后画面未变化，请手动检查。")
+            self._login_calendar_retried = not changed
             self._login_calendar_clicked_at = self._login_calendar_before_click = None
             if not calendar:
                 return False
@@ -1934,9 +1973,9 @@ class BaseBD2Task(BaseTask):
             self.info_set("主页弹窗", "已识别登录签到卡，等待可确认的关闭位置。")
             return True
         self._login_calendar_unlocated_since = None
-        previous = getattr(self, "_last_home_overlay_click_ns", None)
+        previous = getattr(self, "_home_modal_clicks", 0)
         self._dismiss_home_modal_close(close, frame.shape[0], context)
-        if getattr(self, "_last_home_overlay_click_ns", None) != previous:
+        if getattr(self, "_home_modal_clicks", 0) > previous:
             self._login_calendar_clicked_at = monotonic()
             self._login_calendar_before_click = close
         return True
@@ -2011,6 +2050,23 @@ class BaseBD2Task(BaseTask):
             lambda: self.operate_click(*CARTRIDGE_RECENT_ENTRY_POINT, after_sleep=0.0)
         )
 
+    def _recent_entry_click_lost(self, observe: float) -> bool:
+        """Whether home stayed on every frame and no request is in flight at the end."""
+        end_at = monotonic() + observe
+        limit = end_at + NETWORK_IDLE_TIMEOUT
+        clear = 0
+        while True:
+            frame = self.capture_frame()
+            if not self._frame_confirms_home(frame, "最近卡带点击后主页复核"):
+                return False
+            clear = 0 if network_spinner_visible(frame) else clear + 1
+            now = monotonic()
+            if now >= end_at and clear >= NETWORK_IDLE_FRAMES:
+                return True
+            if now >= limit:
+                return False
+            self.sleep(0.5)
+
     def open_cartridge_quick_switcher(
         self,
         ensure_home: Callable[[], bool],
@@ -2071,6 +2127,19 @@ class BaseBD2Task(BaseTask):
             special_pages = self._handle_recent_cartridge_special_pages(
                 allow_pvp_pages=recent_cartridge_is_pvp, **entry_options,
             )
+            for pause in RECENT_ENTRY_LOST_PAUSES:
+                if (special_pages is not CartridgeSpecialPageResult.ABSENT
+                        or not self._recent_entry_click_lost(pause)):
+                    break
+                self.info_set("当前阶段", "主页未响应最近卡带点击，重新点击")
+                self._click_recent_cartridge_entry()
+                special_pages = self._handle_recent_cartridge_special_pages(
+                    allow_pvp_pages=recent_cartridge_is_pvp, **entry_options,
+                )
+            else:
+                if (special_pages is CartridgeSpecialPageResult.ABSENT
+                        and self._recent_entry_click_lost(0.0)):
+                    continue
             if special_pages in (CartridgeSpecialPageResult.ABSENT,
                                  CartridgeSpecialPageResult.HANDLED):
                 self.info_set("当前阶段", "寻找快速切换按钮")

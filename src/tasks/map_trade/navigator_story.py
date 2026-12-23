@@ -1991,14 +1991,19 @@ class StoryCardNavigationMixin:
                 )
             )
         )
-        if "确认" in confirmation and self.vision.click_ocr(
-            [r"确认"],
-            roi=FIRST_CARD_CONFIRM_REGION,
-            after_sleep=0.8,
-            name="首次卡带确认",
-        ):
-            self._status("导航状态", "确认首次卡带对话")
-            return True
+        if "确认" in confirmation:
+            disconnect_check = getattr(self, "_detect_game_disconnect_dialog", None)
+            if callable(disconnect_check) and disconnect_check(frame) is not None:
+                self._status("导航状态", "检测到服务器断线弹窗，停止误点确认")
+                return False
+            if self.vision.click_ocr(
+                [r"确认"],
+                roi=FIRST_CARD_CONFIRM_REGION,
+                after_sleep=0.8,
+                name="首次卡带确认",
+            ):
+                self._status("导航状态", "确认首次卡带对话")
+                return True
         return False
 
 
@@ -2111,7 +2116,23 @@ class StoryCardNavigationMixin:
         if not result.success:
             return result
         card = located.card
-        arrival = self._wait_for_story_sandbox(card.number)
+
+        def _retry_card_click(frame) -> bool | None:
+            reconfirmed = self._confirm_story_badge_before_click(frame, located.badge)
+            if reconfirmed is None:
+                self._status(
+                    "卡带补点",
+                    f"剧情游戏卡{card.number}补点前角标位置变化或未确认，停止补点",
+                )
+                return None
+            self._status("卡带补点", f"仍在卡带页，补点剧情游戏卡{card.number}")
+            retried = self.click_confirmed_story_card(
+                LocatedStoryCard(card, *reconfirmed),
+                after_sleep=0.0,
+            )
+            return True if retried.success else None
+
+        arrival = self._wait_for_story_sandbox(card.number, retry_card_menu=_retry_card_click)
         if arrival.success:
             if located.badge.recovery_mode == "event_static":
                 if self.current_collection_target(card) is None:
