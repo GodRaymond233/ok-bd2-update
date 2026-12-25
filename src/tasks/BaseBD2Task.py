@@ -33,7 +33,6 @@ from src.interaction.BD2Interaction import (
     retry_unsent_step,
 )
 from src.scene.BD2Scene import BD2Scene
-from src.scene.ScreenPosition import ScreenPosition
 from src.tasks.pvp_background import (
     BACKGROUND_INDICATOR_ROI,
     is_mirror_wars_repeat_result,
@@ -41,6 +40,7 @@ from src.tasks.pvp_background import (
     stop_auto_battle_cancel_point,
 )
 from src.tasks.task_notifications import log_task_completion
+from src.utils import task_vision
 from src.utils.activity_screen import ActivityScreen
 from src.utils.calibration import HD_720
 from src.utils.home_confirmation import (
@@ -76,7 +76,6 @@ from src.utils.home_confirmation import (
 )
 from src.utils.image_utils import (
     best_pixel_valid_match,
-    green_mask_from_template,
     masked_zncc,
     pixel_similarity,
     read_template_image,
@@ -90,15 +89,15 @@ from src.utils.network_spinner import (
     NETWORK_IDLE_TIMEOUT,
     network_spinner_visible,
 )
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.ocr_utils import normalize_ocr_text, ocr_box_center
 from src.utils.repeated_action import RepeatedAction
 from src.utils.template_resolution import offline_template_scale
 from src.utils.user_action_hint import report_user_action
+from src.utils.vision_models import TemplateSpec
 
 logger = Logger.get_logger(__name__)
 _BACKGROUND_HOME_TASK = ContextVar("bd2_background_home_task", default=None)
 PROBE_OUTPUT_DIR = Path("probe_outputs")
-GREEN_MASK_TOLERANCE = 0
 CARTRIDGE_RECENT_ENTRY_POINT = (0.7875, 0.9111111111111111)
 RECENT_CARTRIDGE_SPECIAL_PAGE_SECONDS = 3.0
 # Observe home this long before each repeat; the second gap outlasts a slow request.
@@ -238,7 +237,6 @@ class BaseBD2Task(BaseTask):
         super().__init__(*args, **kwargs)
         self.visible = False
         self.scene: BD2Scene | None = None
-        self.default_box = ScreenPosition(self)
         self._last_interval_action_time = {}
         self._action_interval_lock = threading.Lock()
         # ``task.info`` is a plain dict shared between the TaskExecutor worker
@@ -265,6 +263,58 @@ class BaseBD2Task(BaseTask):
             }
         )
         self.config_type["后台PVP经珍藏集绕行"] = {"hidden": True}
+
+    def _cfg_value(self, key: str, fallback: Any = None) -> Any:
+        config = getattr(self, "config", None)
+        if config is not None and key in config:
+            return config[key]
+        defaults = getattr(self, "default_config", None)
+        if defaults is not None and key in defaults:
+            return defaults[key]
+        return fallback
+
+    def cfg_bool(self, key: str, default: bool = False) -> bool:
+        """Read a boolean setting from task config with default_config fallback.
+
+        @param key Configuration key name.
+        @param default Fallback value when the key is absent.
+        @returns Boolean configuration value.
+        """
+        return bool(self._cfg_value(key, default))
+
+    def cfg_int(self, key: str, default: int = 0) -> int:
+        """Read an integer setting from task config with default_config fallback.
+
+        @param key Configuration key name.
+        @param default Fallback value when the key is absent.
+        @returns Integer configuration value.
+        """
+        return int(self._cfg_value(key, default))
+
+    def cfg_float(self, key: str, default: float = 0.0) -> float:
+        """Read a floating-point setting from task config with default_config fallback.
+
+        @param key Configuration key name.
+        @param default Fallback value when the key is absent.
+        @returns Float configuration value.
+        """
+        return float(self._cfg_value(key, default))
+
+    def _resolve_ocr_threshold(
+        self,
+        *fallback_keys: str,
+        default: float = 0.2,
+    ) -> float:
+        config = getattr(self, "config", None) or {}
+        own_key = getattr(self, "ocr_threshold_key", None)
+        candidate_keys = (*( (own_key,) if own_key else () ), *fallback_keys)
+        for key in candidate_keys:
+            if key in config:
+                return float(config[key])
+        defaults = getattr(self, "default_config", None) or {}
+        if own_key and own_key in defaults:
+            return float(defaults[own_key])
+        return default
 
     def log_completion(self, message: str) -> None:
         """Publish a completion popup unless this task is running as a batch child."""
@@ -327,15 +377,18 @@ class BaseBD2Task(BaseTask):
             return dict(getattr(self, "info", None) or {})
 
     @property
-    def main_viewport(self) -> Box:
-        return self.box_of_screen(0.05, 0.05, 0.95, 0.95, name="main_viewport")
-
-    @property
     def capture_method_name(self) -> str:
         capture_method = getattr(self.executor.device_manager, "capture_method", None)
         return str(capture_method) if capture_method is not None else "<none>"
 
     def capture_frame(self, screenshot_name: str | None = None):
+        """Capture one frame under a stable game window and input context.
+
+        @param screenshot_name Optional file stem under ``probe_outputs`` to save the frame.
+        @returns Captured BGR/BGRA frame array.
+        @raises FrameContextUnstable When the window/input context keeps changing during capture.
+        @raises GameFrameUnavailable When capture returns ``None`` (e.g., undersized client window).
+        """
         for _attempt in range(3):
             self._ensure_input_desktop()
             context = self._input_target_context()
@@ -420,10 +473,6 @@ class BaseBD2Task(BaseTask):
         output_path.write_text("\n".join(lines), encoding="utf-8")
         self.info_set(info_label, str(output_path))
         return output_path
-
-    @staticmethod
-    def green_mask(template: np.ndarray, tolerance: int = GREEN_MASK_TOLERANCE) -> np.ndarray:
-        return green_mask_from_template(template, tolerance=tolerance)
 
     def click(
         self,
@@ -528,14 +577,154 @@ class BaseBD2Task(BaseTask):
             _BACKGROUND_HOME_TASK.reset(token)
 
     def finish_gameplay_at_home(self) -> bool:
-        """Try to restore home without rewriting the completed task's result."""
+        """Try to restore home without rewriting the completed task's result.
+
+        @returns True when already home, disabled, or home recovery succeeds.
+        """
         if not self.return_home_after_run or not bool(self.config.get("启用", True)):
             return True
         return self.recover_daily_home()
 
+    @staticmethod
+    def _check_activity_return_progression(last_activity_action: str, activity) -> str | None:
+        action = activity[0] if activity else None
+        if last_activity_action == "退出活动主页":
+            expected = action == last_activity_action
+        elif last_activity_action.endswith("列表"):
+            expected = action in (last_activity_action, "退出活动主页")
+        else:
+            expected = action == last_activity_action or bool(
+                action and action.endswith("列表")
+            )
+        if not expected:
+            return f"{last_activity_action}后未确认下一页。"
+        return None
+
+    def _step_activity_return_control(
+        self, activity, activity_clicks: dict, settle: float, trace, input_retry: UnsentInputRetry,
+    ) -> tuple[str, str | None, UnsentInputRetry]:
+        from src.tasks.ActivityDailyTask import ActivityDailyTask, activity_ap_needs_review
+
+        get_task = getattr(getattr(self, "_executor", None), "get_task_by_class", None)
+        daily = get_task(ActivityDailyTask) if get_task else None
+        if activity_ap_needs_review(getattr(daily, "config", {})):
+            return "abort_ap", "活动快速战斗仍待核对，保留当前页面。", input_retry
+        action, point = activity
+        if trace is not None:
+            trace.update(control=action, located=point is not None)
+        if activity_clicks.get(action, 0) >= 2:
+            return "break", f"{action}已点击两次，仍未确认离开。", input_retry
+        if point is None:
+            return "break", f"已识别活动页面，但未确认可用的{action}按钮。", input_retry
+        try:
+            self.sleep(0.35)
+            probe = self._activity_return_control(self.capture_frame())
+            if probe is None or probe[0] != action:
+                return "skip", None, input_retry
+            fresh_point = probe[1]
+            if fresh_point is None or max(
+                abs(current - previous) for current, previous in zip(fresh_point, point)
+            ) > 0.015:
+                return "skip", None, input_retry
+            input_retry.call(
+                self.operate_click,
+                *fresh_point,
+                name=f"自动返回主页-{action}",
+                after_sleep=settle,
+                require_fresh_target=True,
+            )
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            if input_retry.allow(exc):
+                self.info_set("自动返回主页", "点击未发送，重新识别返回控件")
+                self.sleep(0.5)
+                return "retry", None, input_retry
+            return "break", f"{action}失败：{exc}", input_retry
+        activity_clicks[action] = activity_clicks.get(action, 0) + 1
+        if trace is not None:
+            target = (
+                "游戏主页" if action == "退出活动主页"
+                else "活动主页" if action.endswith("列表")
+                else "活动战斗列表"
+            )
+            trace.update(last_action=action, expected=target, clicks=dict(activity_clicks))
+        return "acted", action, UnsentInputRetry()
+
+    def _step_house_or_scene_return(
+        self, step: int, scene_clicks: int, settle: float, input_retry: UnsentInputRetry,
+    ) -> tuple[str, str | None, int, UnsentInputRetry]:
+        # 抽抽乐偶发漏识别会把“主页”误判成非主页；先多帧复核主页。
+        first_point = getattr(self, "_scene_home_point", None)
+        probe_point = None
+        probe_frame = None
+        for _ in range(2):
+            self.sleep(0.4)
+            try:
+                probe_frame = self.capture_frame()
+            except (TaskDisabledException, FinishedException):
+                raise
+            except Exception as exc:
+                return "break", f"复核截图失败：{exc}", scene_clicks, input_retry
+            probe_home, probe_house = self._home_scan(probe_frame)
+            if probe_home:
+                self._auto_return_home_cooldown_until = 0.0
+                return "home", None, scene_clicks, input_retry
+            if not probe_house:
+                return "break", "房子按钮信号不稳定，安全停止，不点击。", scene_clicks, input_retry
+            probe_point = getattr(self, "_scene_home_point", None)
+
+        frame = probe_frame
+        house_match = self._match_house_button(frame)
+        is_scene_point = False
+        if house_match is not None:
+            frame_h, frame_w = frame.shape[:2]
+            x = (house_match.position[0] + house_match.size[0] // 2) / max(1, frame_w)
+            y = (house_match.position[1] + house_match.size[1] // 2) / max(1, frame_h)
+            detail = f"房子图像 @({house_match.position[0]},{house_match.position[1]})"
+        else:
+            if scene_clicks >= SCENE_HOME_MAX_CLICKS:
+                return (
+                    "break",
+                    f"场景返回控件已点击 {scene_clicks} 次仍未回到主页，停止。",
+                    scene_clicks,
+                    input_retry,
+                )
+            point = self._stable_scene_point(first_point, probe_point)
+            if point is None:
+                return (
+                    "break",
+                    "场景返回控件位置前后不一致，安全停止，不点击。",
+                    scene_clicks,
+                    input_retry,
+                )
+            x, y = point
+            detail = f"场景返回控件 @({x * 100:.2f}%,{y * 100:.2f}%)"
+            is_scene_point = True
+
+        self.log_info(f"自动返回主页：第 {step} 步多帧复核确认非主页，点击{detail}。")
+        try:
+            input_retry.call(
+                self.operate_click,
+                x,
+                y,
+                name="自动返回主页-房子",
+                after_sleep=settle,
+            )
+        except (TaskDisabledException, FinishedException):
+            raise
+        except Exception as exc:
+            if input_retry.allow(exc):
+                self.info_set("自动返回主页", "点击未发送，重新识别返回控件")
+                self.sleep(0.5)
+                return "retry", None, scene_clicks, input_retry
+            return "break", f"点击房子按钮失败：{exc}", scene_clicks, input_retry
+        if is_scene_point:
+            scene_clicks += 1
+        return "acted", None, scene_clicks, UnsentInputRetry()
+
     def auto_return_main_home(
         self,
-        max_steps: int | None = None,
         *,
         notify_failure: bool = True,
     ) -> bool:
@@ -547,6 +736,9 @@ class BaseBD2Task(BaseTask):
         - 其他非主页页面优先用房子按钮图像识别，OCR ``H`` 仅作辅助；也可命中左上角
           “返回”模板。证据不足时安全停止，绝不盲点。
         - 重试过程只记普通日志；失败后进入冷却，避免连续弹系统提示。
+
+        @param notify_failure Whether to emit a user notification on failure.
+        @returns True when the main home screen is confirmed, False otherwise.
         """
         remaining = self.auto_return_home_cooldown_remaining()
         if remaining > 0:
@@ -555,11 +747,7 @@ class BaseBD2Task(BaseTask):
             self.log_info(message)
             return False
 
-        step_limit = (
-            int(self.config.get("自动返回主页最大步数", 6))
-            if max_steps is None
-            else int(max_steps)
-        )
+        step_limit = int(self.config.get("自动返回主页最大步数", 6))
         settle = float(self.config.get("返回主页步间等待秒数", 2.5))
         acted = False
         scene_clicks = 0
@@ -583,8 +771,12 @@ class BaseBD2Task(BaseTask):
 
             signals = self._read_home_confirmation_signals(frame, "自动返回主页")
             if trace is not None:
-                trace.update(home=signals[0], left=signals[1], p95=signals[2],
-                             gacha=home_gacha_ocr_matches(signals[3]))
+                trace.update(
+                    home=signals[0],
+                    left=signals[1],
+                    p95=signals[2],
+                    gacha=home_gacha_ocr_matches(signals[3]),
+                )
             is_home, has_house_hint = self._home_scan(frame, signals)
             if is_home:
                 self._auto_return_home_cooldown_until = 0.0
@@ -594,71 +786,26 @@ class BaseBD2Task(BaseTask):
 
             activity = self._activity_return_control(frame)
             if last_activity_action is not None:
-                action = activity[0] if activity else None
-                if last_activity_action == "退出活动主页":
-                    expected = action == last_activity_action
-                elif last_activity_action.endswith("列表"):
-                    expected = action in (last_activity_action, "退出活动主页")
-                else:
-                    expected = action == last_activity_action or bool(
-                        action and action.endswith("列表")
-                    )
-                if not expected:
-                    failure_reason = f"{last_activity_action}后未确认下一页。"
+                progression_error = self._check_activity_return_progression(
+                    last_activity_action, activity
+                )
+                if progression_error is not None:
+                    failure_reason = progression_error
                     break
             if activity is not None:
-                from src.tasks.ActivityDailyTask import ActivityDailyTask, activity_ap_needs_review
-
-                get_task = getattr(getattr(self, "_executor", None), "get_task_by_class", None)
-                daily = get_task(ActivityDailyTask) if get_task else None
-                if activity_ap_needs_review(getattr(daily, "config", {})):
-                    return self._finish_auto_return_failure(
-                        "活动快速战斗仍待核对，保留当前页面。", notify=notify_failure,
-                    )
-                action, point = activity
-                if trace is not None:
-                    trace.update(control=action, located=point is not None)
-                if activity_clicks.get(action, 0) >= 2:
-                    failure_reason = f"{action}已点击两次，仍未确认离开。"
+                status, detail, input_retry = self._step_activity_return_control(
+                    activity, activity_clicks, settle, trace, input_retry
+                )
+                if status == "abort_ap":
+                    return self._finish_auto_return_failure(detail, notify=notify_failure)
+                if status == "break":
+                    failure_reason = detail
                     break
-                if point is None:
-                    failure_reason = f"已识别活动页面，但未确认可用的{action}按钮。"
-                    break
-                try:
-                    self.sleep(0.35)
-                    probe = self._activity_return_control(self.capture_frame())
-                    if probe is None or probe[0] != action:
-                        continue
-                    fresh_point = probe[1]
-                    if fresh_point is None or max(
-                        abs(current - previous) for current, previous in zip(fresh_point, point)
-                    ) > 0.015:
-                        continue
-                    input_retry.call(
-                        self.operate_click,
-                        *fresh_point,
-                        name=f"自动返回主页-{action}",
-                        after_sleep=settle,
-                        require_fresh_target=True,
-                    )
-                except (TaskDisabledException, FinishedException):
-                    raise
-                except Exception as exc:
-                    if input_retry.allow(exc):
-                        step -= 1
-                        self.info_set("自动返回主页", "点击未发送，重新识别返回控件")
-                        self.sleep(0.5)
-                        continue
-                    failure_reason = f"{action}失败：{exc}"
-                    break
-                activity_clicks[action] = activity_clicks.get(action, 0) + 1
-                last_activity_action = action
-                if trace is not None:
-                    target = ("游戏主页" if action == "退出活动主页" else
-                              "活动主页" if action.endswith("列表") else "活动战斗列表")
-                    trace.update(last_action=action, expected=target, clicks=dict(activity_clicks))
-                acted = True
-                input_retry = UnsentInputRetry()
+                if status == "retry":
+                    step -= 1
+                elif status == "acted":
+                    last_activity_action = detail
+                    acted = True
                 continue
 
             if self.dismiss_home_announcement(frame, signals, "自动返回主页"):
@@ -672,88 +819,18 @@ class BaseBD2Task(BaseTask):
                 continue
 
             if has_house_hint:
-                # 抽抽乐偶发漏识别会把“主页”误判成非主页；先多帧复核主页。
-                first_point = getattr(self, "_scene_home_point", None)
-                probe_point = None
-                stable = True
-                for _ in range(2):
-                    self.sleep(0.4)
-                    try:
-                        probe_frame = self.capture_frame()
-                    except (TaskDisabledException, FinishedException):
-                        raise
-                    except Exception as exc:
-                        stable = False
-                        failure_reason = f"复核截图失败：{exc}"
-                        break
-                    probe_home, probe_house = self._home_scan(probe_frame)
-                    if probe_home:
-                        self._auto_return_home_cooldown_until = 0.0
-                        return True
-                    if not probe_house:
-                        stable = False
-                        failure_reason = "房子按钮信号不稳定，安全停止，不点击。"
-                        break
-                    probe_point = getattr(self, "_scene_home_point", None)
-
-                if not stable:
-                    break
-
-                frame = probe_frame
-                house_match = self._match_house_button(frame)
-                is_scene_point = False
-                if house_match is not None:
-                    frame_h, frame_w = frame.shape[:2]
-                    x = (
-                        house_match.position[0] + house_match.size[0] // 2
-                    ) / max(1, frame_w)
-                    y = (
-                        house_match.position[1] + house_match.size[1] // 2
-                    ) / max(1, frame_h)
-                    detail = (
-                        f"房子图像 @({house_match.position[0]},"
-                        f"{house_match.position[1]})"
-                    )
-                else:
-                    if scene_clicks >= SCENE_HOME_MAX_CLICKS:
-                        failure_reason = (
-                            f"场景返回控件已点击 {scene_clicks} 次仍未回到主页，停止。"
-                        )
-                        break
-                    point = self._stable_scene_point(first_point, probe_point)
-                    if point is None:
-                        failure_reason = "场景返回控件位置前后不一致，安全停止，不点击。"
-                        break
-                    x, y = point
-                    detail = f"场景返回控件 @({x * 100:.2f}%,{y * 100:.2f}%)"
-                    is_scene_point = True
-
-                self.log_info(
-                    f"自动返回主页：第 {step} 步多帧复核确认非主页，"
-                    f"点击{detail}。"
+                status, detail, scene_clicks, input_retry = self._step_house_or_scene_return(
+                    step, scene_clicks, settle, input_retry
                 )
-                try:
-                    input_retry.call(
-                        self.operate_click,
-                        x,
-                        y,
-                        name="自动返回主页-房子",
-                        after_sleep=settle,
-                    )
-                except (TaskDisabledException, FinishedException):
-                    raise
-                except Exception as exc:
-                    if input_retry.allow(exc):
-                        step -= 1
-                        self.info_set("自动返回主页", "点击未发送，重新识别返回控件")
-                        self.sleep(0.5)
-                        continue
-                    failure_reason = f"点击房子按钮失败：{exc}"
+                if status == "home":
+                    return True
+                if status == "break":
+                    failure_reason = detail
                     break
-                acted = True
-                input_retry = UnsentInputRetry()
-                if is_scene_point:
-                    scene_clicks += 1
+                if status == "retry":
+                    step -= 1
+                else:
+                    acted = True
                 continue
 
             if self._click_top_left_back(frame, step):
@@ -763,9 +840,7 @@ class BaseBD2Task(BaseTask):
 
             # 新闻/公告整页这类铺满全屏的子页：只有左上角箭头能退出，
             # 上面两条通用信号都命中不了，用 OCR 标题做最后一次确认。
-            if self.dismiss_fullscreen_news_page(
-                frame, context="自动返回主页",
-            ):
+            if self.dismiss_fullscreen_news_page(frame, context="自动返回主页"):
                 self.sleep(settle)
                 acted = True
                 continue
@@ -867,7 +942,7 @@ class BaseBD2Task(BaseTask):
         threshold = self._home_p95_threshold()
         if (0 < hits < HOME_LEFT_COLUMN_REQUIRED_HITS and frame.shape[0] <= HD_720.height
                 and brightness < threshold and home_gacha_ocr_matches(gacha)):
-            left = self._quick_vision().ocr_text(
+            left = self._shared_vision().ocr_text(
                 frame, "返回主页收尾 左列复读", relative_roi=HOME_LEFT_COLUMN_OCR_RELATIVE_ROI,
                 ocr_scale=2.0,
             )
@@ -881,7 +956,9 @@ class BaseBD2Task(BaseTask):
         bbox = modal_panel_bbox(frame)
         if bbox is None or home_left_column_p95_brightness(frame, bbox) >= threshold:
             return None
-        _, update_notice, advertisement = read_home_announcement(frame, self._quick_vision(), gacha)
+        _, update_notice, advertisement = read_home_announcement(
+            frame, self._shared_vision(), gacha
+        )
         if not (update_notice or advertisement):
             return None
         close = self._home_modal_close_target(
@@ -905,15 +982,25 @@ class BaseBD2Task(BaseTask):
         self.log_warning(message, notify=notify)
         return False
 
+    def _match_central_template(self, frame, spec: TemplateSpec, *, min_size: int = 8):
+        cache = self.__dict__.setdefault("_central_template_cache", {})
+
+        def loader(_template_dir, template_spec):
+            loaded = task_vision.load_template(TEMPLATE_DIR, template_spec, cache=cache)
+            return loaded[0], loaded[1]
+
+        return task_vision.match_template(
+            frame,
+            spec,
+            self.config,
+            TEMPLATE_DIR,
+            cache=cache,
+            min_size=min_size,
+            loader=loader,
+        )
+
     def _match_house_button(self, frame):
         """用专门的 1080p 基准模板识别右上角小房子按钮。"""
-        try:
-            from src.utils import task_vision
-            from src.utils.vision_models import TemplateSpec
-        except Exception as exc:
-            self.log_warning(f"自动返回主页：加载房子模板匹配依赖失败：{exc}")
-            return None
-
         try:
             threshold = float(self.config.get("返回主页房子模板阈值", 0.85))
             spec = TemplateSpec(
@@ -938,15 +1025,7 @@ class BaseBD2Task(BaseTask):
                 min_pixel_score=0.70,
                 min_zncc_score=0.70,
             )
-            cache = self.__dict__.setdefault("_central_template_cache", {})
-            result = task_vision.match_template(
-                frame,
-                spec,
-                self.config,
-                TEMPLATE_DIR,
-                cache=cache,
-                min_size=4,
-            )
+            result = self._match_central_template(frame, spec, min_size=4)
             if result.score < threshold:
                 self.info_set(
                     "返回主页房子模板",
@@ -1190,7 +1269,7 @@ class BaseBD2Task(BaseTask):
 
         frame_h, frame_w = frame.shape[:2]
         try:
-            boxes = self._quick_vision().ocr_boxes(
+            boxes = self._shared_vision().ocr_boxes(
                 frame,
                 f"{context} 弹窗按钮",
                 target_height=720,
@@ -1203,7 +1282,7 @@ class BaseBD2Task(BaseTask):
 
         kind = home_popup_kind(normalize_ocr_text(" ".join(box.name for box in boxes)))
         if kind:
-            _, center_boxes = read_home_center(frame, self._quick_vision())
+            _, center_boxes = read_home_center(frame, self._shared_vision())
             return self._dismiss_known_home_popup(frame, center_boxes, context, kind)
         point = modal_cancel_point(boxes, frame_w, frame_h)
         if point is None:
@@ -1268,6 +1347,12 @@ class BaseBD2Task(BaseTask):
         固定清理点又落在左侧分类栏（只切换分类），所以旧逻辑会一直循环到超时。
         这里只在 OCR 明确读到 新闻／公告 标题或左侧分类时才点击，绝不盲点；
         返回点击达到重试上限后报告失败，由调用方处理。
+
+        @param frame Current game frame.
+        @param boxes Optional precomputed OCR boxes for the frame.
+        @param ocr_text Optional precomputed full-frame OCR text.
+        @param context Caller label used in logs and status updates.
+        @returns True when a news/announcement page was detected and handled or throttled.
         """
         width = height = 0
         if frame is not None:
@@ -1284,7 +1369,7 @@ class BaseBD2Task(BaseTask):
                 boxes = list(
                     self.ocr(
                         frame=frame,
-                        threshold=float(self.config.get("日常 OCR 阈值", 0.2)),
+                        threshold=self._resolve_ocr_threshold("日常 OCR 阈值", default=0.2),
                         target_height=720,
                         log=False,
                         name=f"{context}整页",
@@ -1367,15 +1452,15 @@ class BaseBD2Task(BaseTask):
     def quick_switch_panel(self):
         from src.tasks.quick_switch_panel import QuickSwitchPanel
 
-        return QuickSwitchPanel(self, self._quick_vision())
+        return QuickSwitchPanel(self, self._shared_vision())
 
-    def _quick_vision(self):
+    def _shared_vision(self):
         from src.tasks.map_trade.vision import Vision
 
-        vision = getattr(self, "_quick_hunt_vision", None)
+        vision = getattr(self, "_vision_helper", None)
         if vision is None:
             vision = Vision(self)
-            self._quick_hunt_vision = vision
+            self._vision_helper = vision
         return vision
 
     def _read_home_confirmation_signals(self, frame, ocr_name: str):
@@ -1383,7 +1468,7 @@ class BaseBD2Task(BaseTask):
         pending = getattr(self, "_pending_home_pvp_result", None)
         verifying = bool(getattr(self, "_known_popup_attempts", None)) or pending is not None
         signals = read_home_signals(
-            frame, self._quick_vision(), self._home_p95_threshold(), ocr_name, self.info_set,
+            frame, self._shared_vision(), self._home_p95_threshold(), ocr_name, self.info_set,
             check_center=getattr(self, "_check_home_center", False) or verifying,
             center_sample=center,
         )
@@ -1433,12 +1518,6 @@ class BaseBD2Task(BaseTask):
     def _click_top_left_back(self, frame, step: int) -> bool:
         """左上角 ROI + 统一模板匹配“返回”条；命中才点击。"""
         try:
-            from src.tasks.map_trade.models import TemplateSpec
-            from src.utils import task_vision
-        except Exception as exc:
-            self.log_warning(f"自动返回主页：导入模板匹配失败：{exc}")
-            return False
-        try:
             threshold = float(self.config.get("左上角返回模板阈值", 0.55))
             spec = TemplateSpec(
                 name="top_left_back_bar",
@@ -1449,23 +1528,7 @@ class BaseBD2Task(BaseTask):
                 candidate_center_roi=(0.0, 0.0, 0.16, 0.14),
                 scale_ratios=(0.95, 1.0, 1.05),
             )
-            cache = self.__dict__.setdefault("_central_template_cache", {})
-
-            def loader(_template_dir, template_spec):
-                loaded = task_vision.load_template(
-                    TEMPLATE_DIR, template_spec, cache=cache
-                )
-                return loaded[0], loaded[1]
-
-            result = task_vision.match_template(
-                frame,
-                spec,
-                self.config,
-                TEMPLATE_DIR,
-                cache=cache,
-                min_size=8,
-                loader=loader,
-            )
+            result = self._match_central_template(frame, spec, min_size=8)
             frame_h, frame_w = frame.shape[:2]
             if result.score < threshold:
                 self.info_set("左上角返回模板", f"未命中 {result.score:.3f}/{threshold:.3f}")
@@ -1569,6 +1632,25 @@ class BaseBD2Task(BaseTask):
         retry_target=None,
         retry_guard=None,
     ) -> Any:
+        """Send a guarded mouse click using the active interaction mode.
+
+        @param x Client pixel X, relative X (0-1), or OCR ``Box``/list.
+        @param y Client pixel Y or relative Y (0-1) when ``x`` is numeric.
+        @param restore_cursor Whether to restore the host cursor after foreground clicks.
+        @param name Human-readable label for logs.
+        @param interval Optional per-action cooldown in seconds.
+        @param down_time Mouse button hold duration in seconds.
+        @param after_sleep Post-click sleep duration in seconds.
+        @param key Mouse button name (defaults to ``"left"``).
+        @param hcenter Whether to center horizontally when clicking a box.
+        @param vcenter Whether to center vertically when clicking a box.
+        @param action_name Key used to track ``interval`` throttling.
+        @param require_fresh_target Require unchanged window/input context before sending.
+        @param retry_target Optional callable returning a refreshed ``(x, y)`` target.
+        @param retry_guard Optional predicate checked before retrying an unsent click.
+        @returns Underlying click result, or ``False`` when throttled by ``interval``.
+        @raises InputTargetChanged When the target context changes before the click is dispatched.
+        """
         action_name = action_name or "operate_click"
         if not self._check_action_interval(action_name, interval):
             return False
@@ -1666,6 +1748,123 @@ class BaseBD2Task(BaseTask):
             return f"{action_name}: boxes={len(x)}"
         return f"{action_name}: target={x!r},{y!r}"
 
+    @staticmethod
+    def _drag_background(
+        interaction,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        duration: float,
+        steps: int,
+    ) -> None:
+        import win32con
+
+        interaction.move(*start)
+        interaction.mouse_down(*start)
+        try:
+            for index in range(1, steps + 1):
+                ratio = index / steps
+                interaction.move(
+                    round(start[0] + (end[0] - start[0]) * ratio),
+                    round(start[1] + (end[1] - start[1]) * ratio),
+                    down_btn=win32con.MK_LBUTTON,
+                )
+                time.sleep(duration / steps)
+        finally:
+            interaction.mouse_up()
+
+    def _drag_post_if_covered(
+        self,
+        interaction,
+        start_abs: tuple[int, int],
+        start: tuple[int, int],
+        end: tuple[int, int],
+        target,
+        duration: float,
+        steps: int,
+    ) -> bool:
+        import win32con
+        import win32gui
+
+        hit = win32gui.WindowFromPoint(start_abs)
+        if not hit:
+            raise InputTargetChanged("无法确认游戏拖动起点，本次拖动尚未发送")
+        if win32gui.GetAncestor(hit, win32con.GA_ROOT) == target:
+            return False
+        import win32process
+
+        try:
+            pid = win32process.GetWindowThreadProcessId(hit)[1]
+            detail = f"PID={pid}, class={win32gui.GetClassName(hit)}"
+        except win32gui.error:
+            detail = "遮挡窗口已变化"
+        self.info_set("拖动起点被遮挡", f"{detail}，改用游戏窗口消息")
+        interaction.post_swipe(*start, *end, duration=duration, steps=steps)
+        return True
+
+    def _drag_foreground(
+        self,
+        interaction,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        duration: float,
+        steps: int,
+    ) -> None:
+        import win32api
+        import win32con
+        import win32gui
+
+        if interaction is not None and hasattr(interaction, "force_activate"):
+            interaction.force_activate()
+        elif interaction is not None and hasattr(interaction, "try_activate"):
+            interaction.try_activate()
+        capture = getattr(interaction, "capture", None)
+        desktop = isinstance(interaction, BD2Interaction)
+
+        def to_screen(point: tuple[int, int]) -> tuple[int, int]:
+            if desktop:
+                return interaction.client_to_screen(*point)
+            if capture is not None and hasattr(capture, "get_abs_cords"):
+                return capture.get_abs_cords(point[0], point[1])
+            return point
+
+        start_abs = to_screen(start)
+        end_abs = to_screen(end)
+        place_cursor = interaction.place_cursor if desktop else win32api.SetCursorPos
+        target = None
+        foreground = None
+        if desktop:
+            interaction.require_pointer_idle()
+            window = interaction.hwnd_window
+            target = window.top_hwnd or window.hwnd
+            if self._drag_post_if_covered(
+                interaction, start_abs, start, end, target, duration, steps
+            ):
+                return
+            foreground = win32gui.GetForegroundWindow()
+        place_cursor(start_abs)
+        time.sleep(0.03)
+        if desktop:
+            interaction.require_pointer_idle(start_abs, foreground)
+            if self._drag_post_if_covered(
+                interaction, start_abs, start, end, target, duration, steps
+            ):
+                return
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        try:
+            previous = start_abs
+            for index in range(1, steps + 1):
+                if desktop and win32api.GetCursorPos() != previous:
+                    raise RuntimeError("拖动期间用户移动了指针，已结束本次拖动")
+                ratio = index / steps
+                previous = (
+                    round(start_abs[0] + (end_abs[0] - start_abs[0]) * ratio),
+                    round(start_abs[1] + (end_abs[1] - start_abs[1]) * ratio),
+                )
+                place_cursor(previous)
+                time.sleep(duration / steps)
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+
     def drag_client(
         self,
         start: tuple[int, int],
@@ -1673,7 +1872,13 @@ class BaseBD2Task(BaseTask):
         duration: float = 0.7,
         after_sleep: float = 0.0,
     ) -> None:
-        """Drag in the selected mouse mode."""
+        """Drag between two client-pixel coordinates in the selected mouse mode.
+
+        @param start Starting ``(x, y)`` client-pixel coordinate.
+        @param end Ending ``(x, y)`` client-pixel coordinate.
+        @param duration Drag duration in seconds.
+        @param after_sleep Post-drag sleep duration in seconds.
+        """
 
         interaction = getattr(self.executor, "interaction", None)
         if isinstance(interaction, ChildSessionInteraction):
@@ -1686,88 +1891,11 @@ class BaseBD2Task(BaseTask):
         )
 
         def action():
-            import win32api
-            import win32con
-            import win32gui
-
             steps = max(6, round(duration / 0.03))
             if background:
-                interaction.move(*start)
-                interaction.mouse_down(*start)
-                try:
-                    for index in range(1, steps + 1):
-                        ratio = index / steps
-                        interaction.move(
-                            round(start[0] + (end[0] - start[0]) * ratio),
-                            round(start[1] + (end[1] - start[1]) * ratio),
-                            down_btn=win32con.MK_LBUTTON,
-                        )
-                        time.sleep(duration / steps)
-                finally:
-                    interaction.mouse_up()
-                return
-            if interaction is not None and hasattr(interaction, "force_activate"):
-                interaction.force_activate()
-            elif interaction is not None and hasattr(interaction, "try_activate"):
-                interaction.try_activate()
-            capture = getattr(interaction, "capture", None)
-
-            def to_screen(point: tuple[int, int]) -> tuple[int, int]:
-                if isinstance(interaction, BD2Interaction):
-                    return interaction.client_to_screen(*point)
-                if capture is not None and hasattr(capture, "get_abs_cords"):
-                    return capture.get_abs_cords(point[0], point[1])
-                return point
-
-            start_abs = to_screen(start)
-            end_abs = to_screen(end)
-            desktop = isinstance(interaction, BD2Interaction)
-            place_cursor = interaction.place_cursor if desktop else win32api.SetCursorPos
-
-            def post_if_covered():
-                hit = win32gui.WindowFromPoint(start_abs)
-                if not hit:
-                    raise InputTargetChanged("无法确认游戏拖动起点，本次拖动尚未发送")
-                if win32gui.GetAncestor(hit, win32con.GA_ROOT) == target:
-                    return False
-                import win32process
-
-                try:
-                    pid = win32process.GetWindowThreadProcessId(hit)[1]
-                    detail = f"PID={pid}, class={win32gui.GetClassName(hit)}"
-                except win32gui.error:
-                    detail = "遮挡窗口已变化"
-                self.info_set("拖动起点被遮挡", f"{detail}，改用游戏窗口消息")
-                interaction.post_swipe(*start, *end, duration=duration, steps=steps)
-                return True
-
-            if desktop:
-                interaction.require_pointer_idle()
-                window = interaction.hwnd_window
-                target = window.top_hwnd or window.hwnd
-                if post_if_covered():
-                    return
-                foreground = win32gui.GetForegroundWindow()
-            place_cursor(start_abs)
-            time.sleep(0.03)
-            if desktop:
-                interaction.require_pointer_idle(start_abs, foreground)
-                if post_if_covered():
-                    return
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            try:
-                previous = start_abs
-                for index in range(1, steps + 1):
-                    if desktop and win32api.GetCursorPos() != previous:
-                        raise RuntimeError("拖动期间用户移动了指针，已结束本次拖动")
-                    ratio = index / steps
-                    x = round(start_abs[0] + (end_abs[0] - start_abs[0]) * ratio)
-                    y = round(start_abs[1] + (end_abs[1] - start_abs[1]) * ratio)
-                    previous = (x, y)
-                    place_cursor(previous)
-                    time.sleep(duration / steps)
-            finally:
-                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                self._drag_background(interaction, start, end, duration, steps)
+            else:
+                self._drag_foreground(interaction, start, end, duration, steps)
 
         self._operate_pointer_action(action, block=not background, restore_cursor=not background)
         self.sleep(after_sleep)
@@ -1780,7 +1908,15 @@ class BaseBD2Task(BaseTask):
         interval: float = 0.1,
         after_sleep: float = 0.0,
     ) -> None:
-        """Send mouse-wheel events at a relative client point in the selected mode."""
+        """Send mouse-wheel events at a relative client point in the selected mode.
+
+        @param relative_point Normalized ``(x, y)`` coordinate in ``[0, 1]``.
+        @param scroll_amount Wheel delta per event (positive up, negative down).
+        @param count Number of wheel events to send.
+        @param interval Delay in seconds between consecutive wheel events.
+        @param after_sleep Post-scroll sleep duration in seconds.
+        @raises RuntimeError When the active interaction backend lacks ``scroll``.
+        """
 
         frame = self.capture_frame()
         height, width = frame.shape[:2]
@@ -1833,7 +1969,7 @@ class BaseBD2Task(BaseTask):
         if confirmed or frame is None:
             self._update_notice_clicks = 0
             return False
-        vision = self._quick_vision()
+        vision = self._shared_vision()
         sample = getattr(self, "_home_center_sample", None)
         if sample and sample[0]() is frame:
             notice, boxes = sample[1]
@@ -1988,7 +2124,17 @@ class BaseBD2Task(BaseTask):
         *, recover: bool = True, exit_scene=None, max_clicks: int = 1,
         retry_interval: float = 0.0,
     ) -> bool:
-        """Acquire home. A scene exit must identify its own control on the supplied frame."""
+        """Acquire home. A scene exit must identify its own control on the supplied frame.
+
+        @param name Context label used for OCR naming and status updates.
+        @param interval Poll interval in seconds.
+        @param timeout Optional override for ``主页确认等待秒数``.
+        @param recover Whether to invoke ``recover_daily_home`` if confirmation times out.
+        @param exit_scene Optional callback receiving a frame to exit the current scene.
+        @param max_clicks Maximum number of ``exit_scene`` invocations.
+        @param retry_interval Minimum seconds between ``exit_scene`` invocations.
+        @returns True when the home screen is confirmed, False otherwise.
+        """
         if timeout is None:
             timeout = float(self.config.get("主页确认等待秒数", 10.0))
         deadline = self._active_time(monotonic) + max(0.0, timeout)
@@ -2244,9 +2390,6 @@ class BaseBD2Task(BaseTask):
         except Exception as exc:
             self.log_warning(f"诊断截图保存失败：{exc}")
 
-    def _recent_cartridge_is_pvp(self) -> bool:
-        return self._recent_cartridge_state().recent_pvp
-
     def _recent_cartridge_state(self):
         """Detect whether clicking the recent cartridge may open a PVP page."""
         frame = self.capture_frame()
@@ -2254,7 +2397,7 @@ class BaseBD2Task(BaseTask):
             raise RuntimeError("最近卡带入口未确认干净主页，停止切换。")
         result = self._match_recent_pvp_cartridge(frame)
         boxes = []
-        vision = self._quick_vision()
+        vision = self._shared_vision()
         for roi in ((.70, .82, .99, .99), BACKGROUND_INDICATOR_ROI):
             boxes.extend(vision.ocr_boxes(frame, "主页后台战斗", relative_roi=roi, ocr_scale=2))
         h, w = frame.shape[:2]
@@ -2515,19 +2658,12 @@ class BaseBD2Task(BaseTask):
         try:
             if frame is None:
                 frame = self.capture_frame()
-            config = getattr(self, "config", {})
-            threshold = next(
-                (
-                    float(config[key])
-                    for key in (
-                        "PVP OCR 阈值",
-                        "广场 OCR 阈值",
-                        "跑商 OCR 阈值",
-                        "跑图 OCR 阈值",
-                    )
-                    if key in config
-                ),
-                0.2,
+            threshold = self._resolve_ocr_threshold(
+                "PVP OCR 阈值",
+                "跑图跑商 OCR 阈值",
+                "跑商 OCR 阈值",
+                "跑图 OCR 阈值",
+                default=0.2,
             )
             boxes = self.ocr(
                 frame=frame,
@@ -2554,16 +2690,7 @@ class BaseBD2Task(BaseTask):
                 return box
         return None
 
-    @staticmethod
-    def _ocr_box_center(box) -> tuple[float, float] | None:
-        values = tuple(getattr(box, key, None) for key in ("x", "y", "width", "height"))
-        if any(value is None for value in values):
-            raw_box = getattr(box, "box", None)
-            if raw_box is None or len(raw_box) < 4:
-                return None
-            values = tuple(raw_box[:4])
-        x, y, width, height = (float(value) for value in values)
-        return x + width / 2, y + height / 2
+    _ocr_box_center = staticmethod(ocr_box_center)
 
     def _check_action_interval(self, action_name: Any, interval: float) -> bool:
         if interval <= 0:
@@ -2669,8 +2796,8 @@ def task_info_snapshot(task) -> dict:
     """Best-effort thread-safe copy of ``task.info`` for any task object.
 
     ``BaseBD2Task`` (and subclasses) expose a locked ``info_snapshot``; tasks
-    outside that hierarchy — ok-framework tasks such as ``BD2TriggerTask`` or
-    plain stubs — only get an unlocked ``dict`` copy.  For those, a concurrent
+    outside that hierarchy — raw ok-framework tasks or plain stubs — only get an
+    unlocked ``dict`` copy.  For those, a concurrent
     mutation can still surface as ``RuntimeError`` mid-copy, which is swallowed
     into an empty snapshot so UI/diagnostics readers stay alive.
     Callers that must know about snapshot failures (diagnostics) perform their

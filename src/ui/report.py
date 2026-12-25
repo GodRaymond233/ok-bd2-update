@@ -27,6 +27,7 @@ from src.diagnostics.service import DiagnosticsManager
 from src.executor_guard import legacy_guard
 from src.ui.task_icons import icon_path
 from src.ui.text import tr
+from src.ui.widgets import clear_layout
 
 REPORTS = Path("logs/reports")
 
@@ -258,7 +259,7 @@ class ReportTab(CustomTab):
         self.recent = QVBoxLayout()
         self.addLayout(self.recent)
         self.update_recent()
-        self.schedule_heading = Label(tr(tr("计划任务启动失败")), "subtitle")
+        self.schedule_heading = Label(tr("计划任务启动失败"), "subtitle")
         self.add_widget(self.schedule_heading)
         self.schedule_failures = QVBoxLayout()
         self.addLayout(self.schedule_failures)
@@ -277,7 +278,7 @@ class ReportTab(CustomTab):
             details = record.get("details") or {}
             code = details.get("退出码", "—") if isinstance(details, dict) else "—"
             time_label = datetime.fromtimestamp(record["finished"]).strftime("%Y-%m-%d %H:%M")
-            text = tr(tr("{time} · {task} · 退出码 {code}\n{reason}")).format(
+            text = tr("{time} · {task} · 退出码 {code}\n{reason}").format(
                 time=time_label, task=record["task"], code=code, reason=record.get("status", ""),
             )
             label = Label(text, "secondary", word_wrap=True)
@@ -377,14 +378,7 @@ class ReportTab(CustomTab):
         if not self.session:
             self.shown_snapshot = None
 
-    @staticmethod
-    def clear_row(layout):
-        while layout.count():
-            item = layout.takeAt(0)
-            if widget := item.widget():
-                widget.hide()
-                widget.setParent(None)
-                widget.deleteLater()
+    clear_row = staticmethod(clear_layout)
 
     def show_snapshot(self, snap):
         self.clear_row(self.evidence_row)

@@ -23,10 +23,7 @@ import cv2
 import numpy as np
 
 from src.utils.image_utils import relative_roi_frame
-from src.utils.ocr_utils import normalize_ocr_text
-
-REFERENCE_WIDTH = 1920
-REFERENCE_HEIGHT = 1080
+from src.utils.ocr_utils import normalize_ocr_text, ocr_box_relative_center
 
 # Home-screen left icon column. Real OCR merges "经营管理格鲁TALK" into ONE box
 # whose center points at 经营管理 (~0.171); the 格鲁TALK icon sits near 0.205.
@@ -49,10 +46,6 @@ LIST_PAGE_MIN_HITS = 2
 # Only words that cannot come from the global bottom navigation bar.
 DIALOGUE_KEYWORDS = (
     "跳过", "skip", "点击继续", "自动播放", "continue", "tap",
-)
-EXHAUSTED_KEYWORDS = (
-    "次数已用尽", "今日已用完", "今日次数", "0/3", "没有可对话", "全部完成",
-    "无可进行", "明日", "已全部阅读", "剩余相遇0", "今日的剩余相遇0",
 )
 POPUP_KEYWORDS = (
     "获得物品", "获得奖励", "获得道具", "点击画面即可返回", "奖励获得",
@@ -138,15 +131,7 @@ def _plain(value: object) -> str:
 
 
 def _point(box, width: int, height: int) -> tuple[float, float] | None:
-    if width <= 0 or height <= 0:
-        return None
-    x = getattr(box, "x", None)
-    y = getattr(box, "y", None)
-    w = getattr(box, "width", 0) or 0
-    h = getattr(box, "height", 0) or 0
-    if x is None or y is None:
-        return None
-    return ((float(x) + float(w) / 2) / width, (float(y) + float(h) / 2) / height)
+    return ocr_box_relative_center(box, width, height)
 
 
 def _inside(point: tuple[float, float], roi: tuple[float, float, float, float]) -> bool:
@@ -200,9 +185,13 @@ def episode_number(text: object) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _is_bgr_frame(frame) -> bool:
+    return frame is not None and getattr(frame, "ndim", 0) == 3 and frame.shape[2] >= 3
+
+
 def _visual_close_button_point(frame) -> tuple[float, float] | None:
     """Locate the white X on the blue GLU TALK header bar when OCR misses 'X'."""
-    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3:
+    if not _is_bgr_frame(frame):
         return None
     height, width = frame.shape[:2]
     if width <= 0 or height <= 0:
@@ -352,12 +341,6 @@ def classify_talk_page(text: object) -> TalkView:
     return TalkView("unknown", "未命中列表页/对话页任何关键词")
 
 
-def is_exhausted(text: object) -> bool:
-    if _REMAINING_RE.search(str(text)):
-        return remaining_encounters(text) == 0
-    return bool(matched_keywords(text, EXHAUSTED_KEYWORDS))
-
-
 def available_task_point(
     boxes,
     width: int,
@@ -395,7 +378,7 @@ def unavailable_contact(text: object) -> bool:
 
 def _cyan_badge_boxes(frame, roi: tuple[float, float, float, float]):
     """Locate cyan circular unread badges inside ``roi`` as pixel boxes."""
-    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3:
+    if not _is_bgr_frame(frame):
         return []
     height, width = frame.shape[:2]
     left, top, crop = relative_roi_frame(frame, roi)
@@ -567,7 +550,7 @@ def _blue_reply_pill_point(
     labels: list | None = None,
 ) -> tuple[float, float] | None:
     """Locate the wide sky-blue reply pill below '发送消息' when OCR misses '...'."""
-    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3:
+    if not _is_bgr_frame(frame):
         return None
     height, width = frame.shape[:2]
     if width <= 0 or height <= 0:
@@ -639,9 +622,11 @@ def reply_button_point(
         name = _norm(raw)
         plain = _plain(raw)
         point = _point(box, width, height)
-        if point is None or not _inside(point, roi):
-            continue
-        if require_send_control and point[1] <= send_y:
+        if (
+            point is None
+            or not _inside(point, roi)
+            or (require_send_control and point[1] <= send_y)
+        ):
             continue
         if len(name) < 2:
             single_han = require_send_control and len(name) == 1 and "\u4e00" <= name <= "\u9fff"
@@ -649,7 +634,6 @@ def reply_button_point(
                 require_send_control
                 and not name
                 and bool(_PUNCTUATION_REPLY_RE.fullmatch(plain))
-                and point[1] > send_y
             )
             if not (single_han or punct_reply):
                 continue
@@ -657,9 +641,9 @@ def reply_button_point(
             candidates.append((point[1], point[0], point, label))
             continue
         # "ep2对话结束" is a chapter separator, never a reply button.
-        if _CHAPTER_MARKER_RE.match(name):
-            continue
-        if any(_norm(word) in name for word in REPLY_EXCLUDE_KEYWORDS):
+        if _CHAPTER_MARKER_RE.match(name) or any(
+            _norm(word) in name for word in REPLY_EXCLUDE_KEYWORDS
+        ):
             continue
         candidates.append((point[1], point[0], point, name))
     if ended:

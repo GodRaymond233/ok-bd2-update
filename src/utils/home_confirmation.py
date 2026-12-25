@@ -5,9 +5,9 @@ from typing import Callable
 import cv2
 import numpy as np
 
-from src.utils.calibration import FHD_1080
+from src.utils.calibration import FHD_1080, HD_720
 from src.utils.image_utils import relative_roi_frame, to_gray
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.ocr_utils import normalize_ocr_text, ocr_box_geometry
 
 HOME_GACHA_OCR_REFERENCE_ROI = (110, 993, 95, 54)
 HOME_GACHA_OCR_RELATIVE_ROI = (
@@ -37,7 +37,9 @@ HOME_MODAL_BACKDROP_POINT = (.01, .50)
 
 # 左上图标列整列大 ROI（我的小屋/格鲁TALK/街机游戏）。检测模型需要上下文，
 # 禁止单独拆出单标签小 ROI（实测丢字/返回空）。来源：BUG-20260829-01 实测标定。
+# 右缘约 125px 可能擦到亮色活动立绘，亮度交叉核验仅取左起 305/430 裸露 HUD 区。
 HOME_LEFT_COLUMN_OCR_REFERENCE_ROI = (110, 165, 430, 155)
+HOME_LEFT_COLUMN_EXPOSED_WIDTH_RATIO = 305 / 430
 HOME_LEFT_COLUMN_OCR_RELATIVE_ROI = (
     110 / FHD_1080.width,
     165 / FHD_1080.height,
@@ -109,12 +111,6 @@ NEWS_TITLE_MAX_RELATIVE_Y = 0.15
 #   H 方块   (3578,169)-(3614,207) 36x38，中心 (3596,188) -> 相对 (0.9365, 0.0870)
 # 主页同位置是「房子+齿轮」的设置按钮（相对 x 0.869~0.890），既没有 H 方块，
 # 字形也不同，所以「白方块 + 上方比它宽一倍多的白色房子」是场景界面独有的证据。
-RETURN_HOME_BADGE_RELATIVE_ROI = (0.900, 0.005, 0.990, 0.120)
-RETURN_HOME_BADGE_ICON_RELATIVE_POINT = (0.9365, 0.0537)
-RETURN_HOME_BADGE_LETTERS = ("H",)
-# 实测 2x 放大最稳：3x 时 H 被放大到超出检测框的舒适尺度，反而读不出。
-RETURN_HOME_BADGE_OCR_SCALE = 2.0
-
 # 场景返回控件改用几何判据（不依赖 OCR、不依赖模板文件）。所有尺寸都以
 # 帧高为基准做归一化，1080p / 1440p / 4K 共用同一套阈值。
 SCENE_HOME_BUTTON_RELATIVE_ROI = (0.895, 0.010, 0.995, 0.140)
@@ -204,7 +200,7 @@ MODAL_CANCEL_FORBIDDEN_KEYWORDS = (
 MODAL_CANCEL_MIN_CONFIDENCE = 0.75
 MODAL_CANCEL_MAX_TEXT_LENGTH = 8
 MODAL_CANCEL_RELATIVE_REGION = (0.08, 0.10, 0.92, 0.96)
-MODAL_CANCEL_OCR_TARGET_HEIGHT = 720
+MODAL_CANCEL_OCR_TARGET_HEIGHT = HD_720.height
 
 
 @dataclass(frozen=True)
@@ -266,34 +262,6 @@ def home_left_column_hits(text: object) -> int:
         ):
             hits += 1
     return hits
-
-
-def return_home_badge_hit(boxes, frame_w: int, frame_h: int) -> bool:
-    """Detect the ``H`` key badge under the scene return-home button.
-
-    The badge is a small white rounded square with a black ``H``; the OCR
-    model only reads it reliably on an upscaled local ROI, which is why the
-    caller crops ``RETURN_HOME_BADGE_RELATIVE_ROI`` instead of relying on the
-    full-frame pass. A hit means "a return control is on screen right now",
-    not "we are on the home page".
-    """
-    if not boxes or frame_w <= 0 or frame_h <= 0:
-        return False
-    left, top, right, bottom = RETURN_HOME_BADGE_RELATIVE_ROI
-    min_x, max_x = left * frame_w, right * frame_w
-    min_y, max_y = top * frame_h, bottom * frame_h
-    for box in boxes:
-        name = normalize_ocr_text(getattr(box, "name", "") or "").upper()
-        if name not in RETURN_HOME_BADGE_LETTERS:
-            continue
-        try:
-            center_x = float(box.x) + float(box.width) / 2
-            center_y = float(box.y) + float(box.height) / 2
-        except Exception:
-            continue
-        if min_x <= center_x <= max_x and min_y <= center_y <= max_y:
-            return True
-    return False
 
 
 def _scene_white_mask(crop) -> np.ndarray:
@@ -493,13 +461,13 @@ def _scene_glyph_candidates(crop, gray, frame_h: int) -> list[ScenePlateBox]:
         width = int(stats[index][cv2.CC_STAT_WIDTH])
         height = int(stats[index][cv2.CC_STAT_HEIGHT])
         area = int(stats[index][cv2.CC_STAT_AREA])
-        if width < 6 or height < 7:
-            continue
-        if not (min_h <= height / frame_h <= max_h):
-            continue
-        if not (min_aspect <= width / float(height) <= max_aspect):
-            continue
-        if area / float(width * height) < SCENE_HOME_BUTTON_GLYPH_MIN_FILL:
+        if (
+            width < 6
+            or height < 7
+            or not (min_h <= height / frame_h <= max_h)
+            or not (min_aspect <= width / float(height) <= max_aspect)
+            or area / float(width * height) < SCENE_HOME_BUTTON_GLYPH_MIN_FILL
+        ):
             continue
         pad_x = int(round(pad_x_scale * width))
         pad_y = int(round(pad_y_scale * height))
@@ -561,7 +529,8 @@ def scene_home_button_point(frame) -> tuple[float, float] | None:
     That offset was measured on two resolutions and matched the verified live
     click point to within one pixel.
 
-    Returns relative ``(x, y)`` on the frame, or ``None``.
+    @param frame BGR game screenshot array.
+    @returns Relative ``(x, y)`` click point on the frame, or ``None`` if absent.
     """
     if frame is None:
         return None
@@ -586,9 +555,10 @@ def scene_home_button_point(frame) -> tuple[float, float] | None:
         center_y = y + height / 2.0 - SCENE_HOME_BUTTON_HOUSE_OFFSET * height
         point_x = (left + center_x) / frame_w
         point_y = (top + center_y) / frame_h
-        if not (SCENE_HOME_BUTTON_RELATIVE_ROI[0] - 0.03 <= point_x <= 1.0):
-            continue
-        if not (0.0 <= point_y <= SCENE_HOME_BUTTON_RELATIVE_ROI[3]):
+        if not (
+            SCENE_HOME_BUTTON_RELATIVE_ROI[0] - 0.03 <= point_x <= 1.0
+            and 0.0 <= point_y <= SCENE_HOME_BUTTON_RELATIVE_ROI[3]
+        ):
             continue
         # 方块越大、H 字形可确认的（而不是「太小判不了」的）越可信。
         score = width / float(frame_h) + (0.01 if h_like else 0.0)
@@ -633,9 +603,9 @@ def home_left_column_p95_brightness(frame, panel=None) -> float:
                 max(0, x - left):max(0, x + w - left)] = False
         gray = gray[visible]
     brightness = float(np.percentile(gray, 95)) if gray.size else 0.0
-    # The right edge of the OCR strip can include bright signup artwork.
-    # Keep a wide crop for reading text, but corroborate its light level on exposed HUD.
-    exposed = crop[:, :round(crop.shape[1] * 305 / 430)]
+    # The right edge of the 430px OCR strip can overlap bright event artwork;
+    # corroborate brightness using only the leftmost 305px of exposed HUD plus Gacha.
+    exposed = crop[:, :round(crop.shape[1] * HOME_LEFT_COLUMN_EXPOSED_WIDTH_RATIO)]
     _, _, gacha = relative_roi_frame(frame, HOME_GACHA_OCR_RELATIVE_ROI)
     if exposed.size and gacha.size:
         hud = max(np.percentile(to_gray(exposed), 95), np.percentile(to_gray(gacha), 95))
@@ -794,7 +764,17 @@ def read_home_announcement(frame, vision, gacha, notice=None):
 
 def read_home_signals(frame, vision, brightness_threshold: float, ocr_name: str, report,
                       *, check_center=False, center_sample=None):
-    """Read all home anchors from one supplied frame. Input is owned by the caller."""
+    """Read all home anchors from one supplied frame (input is owned by the caller).
+
+    @param frame BGR game screenshot array.
+    @param vision Vision adapter exposing ``ocr_text`` and optional ``ocr_boxes``.
+    @param brightness_threshold Minimum left-column p95 brightness for an undimmed home screen.
+    @param ocr_name Label prefix used in diagnostic report callbacks.
+    @param report Callback receiving ``(label, detail)`` status pairs.
+    @param check_center When True, inspect the center region for announcements/popups.
+    @param center_sample Optional list to receive ``(notice_text, boxes)`` when sampled.
+    @returns Tuple ``(confirmed, left_hits, p95_brightness, gacha_text)``.
+    """
     left_text = vision.ocr_text(
         frame,
         f"{ocr_name} 左列",
@@ -899,6 +879,80 @@ def home_temporary_announcement_detected(
     )
 
 
+def _downscale_for_modal_detect(gray: np.ndarray) -> tuple[np.ndarray, float]:
+    height, width = gray.shape[:2]
+    scale = min(1.0, MODAL_PANEL_DETECT_MAX_SIDE / float(max(height, width)))
+    if scale >= 1.0:
+        return gray, scale
+    work = cv2.resize(
+        gray,
+        (
+            max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))),
+        ),
+        interpolation=cv2.INTER_AREA,
+    )
+    return work, scale
+
+
+def _find_modal_panel_component(
+    work: np.ndarray,
+    threshold: int,
+    kernel: np.ndarray,
+    *,
+    require_interior: bool,
+) -> tuple[int, int, int, int] | None:
+    work_height, work_width = work.shape[:2]
+    frame_area = float(work_height * work_width)
+    min_center_x, max_center_x, min_center_y, max_center_y = MODAL_PANEL_CENTER_RANGE
+    mask = (work >= threshold).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+    try:
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
+    except cv2.error:
+        return None
+
+    best_area = 0.0
+    found: tuple[int, int, int, int] | None = None
+    for index in range(1, count):
+        left, top, panel_width, panel_height, area = (
+            int(value) for value in stats[index][:5]
+        )
+        if panel_width <= 0 or panel_height <= 0:
+            continue
+        if require_interior and (
+            left <= 0
+            or top <= 0
+            or left + panel_width >= work_width
+            or top + panel_height >= work_height
+        ):
+            continue
+        area_ratio = float(area) / frame_area
+        if not (MODAL_PANEL_MIN_AREA_RATIO <= area_ratio <= MODAL_PANEL_MAX_AREA_RATIO):
+            continue
+        if (
+            panel_width / work_width < MODAL_PANEL_MIN_SIDE_RATIO
+            or panel_height / work_height < MODAL_PANEL_MIN_SIDE_RATIO
+        ):
+            continue
+        center_x = (left + panel_width / 2) / work_width
+        center_y = (top + panel_height / 2) / work_height
+        if not (
+            min_center_x <= center_x <= max_center_x
+            and min_center_y <= center_y <= max_center_y
+            # The panel must cover the frame centre, not sit off to one side.
+            and left < work_width * 0.5 < left + panel_width
+            and top < work_height * 0.5 < top + panel_height
+        ):
+            continue
+        if float(area) > best_area:
+            best_area = float(area)
+            found = (left, top, panel_width, panel_height)
+    return found
+
+
 def modal_panel_bbox(frame) -> tuple[int, int, int, int] | None:
     """Return the (left, top, width, height) of a centred bright modal panel.
 
@@ -908,6 +962,9 @@ def modal_panel_bbox(frame) -> tuple[int, int, int, int] | None:
     configured area range; anything else (HUD numbers, side banners, artwork
     strips) is rejected so callers never click a guessed position.
     Detection runs on a downscaled copy because the mask work is O(pixels).
+
+    @param frame BGR game screenshot array.
+    @returns ``(left, top, width, height)`` in frame pixels, or ``None`` if not detected.
     """
     if frame is None:
         return None
@@ -918,90 +975,23 @@ def modal_panel_bbox(frame) -> tuple[int, int, int, int] | None:
     if height <= 0 or width <= 0:
         return None
 
-    scale = min(1.0, MODAL_PANEL_DETECT_MAX_SIDE / float(max(height, width)))
-    work = gray
-    if scale < 1.0:
-        work = cv2.resize(
-            gray,
-            (
-                max(1, int(round(width * scale))),
-                max(1, int(round(height * scale))),
-            ),
-            interpolation=cv2.INTER_AREA,
-        )
+    work, scale = _downscale_for_modal_detect(gray)
     work_height, work_width = work.shape[:2]
-    if work_height <= 0 or work_width <= 0:
-        return None
-
     kernel_size = max(3, int(round(min(work_height, work_width) * 0.02)))
     if kernel_size % 2 == 0:
         kernel_size += 1
     kernel = np.ones((kernel_size, kernel_size), dtype=np.uint8)
-    frame_area = float(work_height * work_width)
-    min_center_x, max_center_x, min_center_y, max_center_y = (
-        MODAL_PANEL_CENTER_RANGE
+
+    best_bbox = _find_modal_panel_component(
+        work, MODAL_PANEL_BRIGHTNESS_THRESHOLD, kernel, require_interior=False
     )
-
-    def find_bbox(threshold: int, *, require_interior: bool) -> tuple[int, int, int, int] | None:
-        mask = (work >= threshold).astype(np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-
-        try:
-            count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
-                mask, 8,
-            )
-        except cv2.error:
-            return None
-
-        best_area = 0.0
-        found: tuple[int, int, int, int] | None = None
-        for index in range(1, count):
-            left, top, panel_width, panel_height, area = (
-                int(value) for value in stats[index][:5]
-            )
-            if panel_width <= 0 or panel_height <= 0:
-                continue
-            if require_interior and (
-                left <= 0
-                or top <= 0
-                or left + panel_width >= work_width
-                or top + panel_height >= work_height
-            ):
-                continue
-            area_ratio = float(area) / frame_area
-            if not (
-                MODAL_PANEL_MIN_AREA_RATIO <= area_ratio <= MODAL_PANEL_MAX_AREA_RATIO
-            ):
-                continue
-            if (
-                panel_width / work_width < MODAL_PANEL_MIN_SIDE_RATIO
-                or panel_height / work_height < MODAL_PANEL_MIN_SIDE_RATIO
-            ):
-                continue
-            center_x = (left + panel_width / 2) / work_width
-            center_y = (top + panel_height / 2) / work_height
-            if not (min_center_x <= center_x <= max_center_x):
-                continue
-            if not (min_center_y <= center_y <= max_center_y):
-                continue
-            # The panel must cover the frame centre, not sit off to one side.
-            if not (
-                left < work_width * 0.5 < left + panel_width
-                and top < work_height * 0.5 < top + panel_height
-            ):
-                continue
-            if float(area) > best_area:
-                best_area = float(area)
-                found = (left, top, panel_width, panel_height)
-        return found
-
-    best_bbox = find_bbox(MODAL_PANEL_BRIGHTNESS_THRESHOLD, require_interior=False)
     if best_bbox is None:
         margin = max(1, int(round(work_width * 0.08)))
         border = np.concatenate((work[:, :margin].ravel(), work[:, -margin:].ravel()))
         if border.size and float(np.percentile(border, 75)) <= MODAL_PANEL_DIM_BORDER_MAX_P75:
-            best_bbox = find_bbox(MODAL_PANEL_DIM_FALLBACK_THRESHOLD, require_interior=True)
+            best_bbox = _find_modal_panel_component(
+                work, MODAL_PANEL_DIM_FALLBACK_THRESHOLD, kernel, require_interior=True
+            )
     if best_bbox is None or scale >= 1.0:
         return best_bbox
 
@@ -1011,6 +1001,37 @@ def modal_panel_bbox(frame) -> tuple[int, int, int, int] | None:
         min(height - 1, int(round(top / scale))),
         max(1, int(round(panel_width / scale))),
         max(1, int(round(panel_height / scale))),
+    )
+
+
+def _modal_close_roi(
+    bbox: tuple[int, int, int, int],
+    frame_width: int,
+    frame_height: int,
+) -> tuple[int, int, int, int] | None:
+    left, top, panel_width, panel_height = bbox
+    roi_x0 = max(0, left + int(panel_width * MODAL_CLOSE_GLYPH_ROI[0]))
+    roi_x1 = min(frame_width, left + int(panel_width * MODAL_CLOSE_GLYPH_ROI[2]))
+    roi_y0 = max(0, top + int(panel_height * MODAL_CLOSE_GLYPH_ROI[1]))
+    roi_y1 = min(frame_height, top + int(panel_height * MODAL_CLOSE_GLYPH_ROI[3]))
+    if roi_x1 - roi_x0 < 16 or roi_y1 - roi_y0 < 16:
+        return None
+    return roi_x0, roi_y0, roi_x1, roi_y1
+
+
+def _is_diagonal_close_glyph(component: np.ndarray, area: int) -> bool:
+    """Verify both diagonals span the glyph so characters like 「天」 are rejected."""
+    height, width = component.shape[:2]
+    rows, cols = np.indices(component.shape)
+    u = (cols + 0.5) / width
+    v = (rows + 0.5) / height
+    descending = np.abs(u - v) < 0.18
+    ascending = np.abs(1 - u - v) < 0.18
+    if np.count_nonzero(component & (descending | ascending)) < 0.80 * area:
+        return False
+    return not any(
+        (component & diagonal).any(axis=1).mean() < 0.82
+        for diagonal in (ascending, descending)
     )
 
 
@@ -1044,12 +1065,10 @@ def modal_close_glyph(
     if panel_width <= 0 or panel_height <= 0:
         return None
 
-    roi_x0 = max(0, left + int(panel_width * MODAL_CLOSE_GLYPH_ROI[0]))
-    roi_x1 = min(frame_width, left + int(panel_width * MODAL_CLOSE_GLYPH_ROI[2]))
-    roi_y0 = max(0, top + int(panel_height * MODAL_CLOSE_GLYPH_ROI[1]))
-    roi_y1 = min(frame_height, top + int(panel_height * MODAL_CLOSE_GLYPH_ROI[3]))
-    if roi_x1 - roi_x0 < 16 or roi_y1 - roi_y0 < 16:
+    roi = _modal_close_roi((left, top, panel_width, panel_height), frame_width, frame_height)
+    if roi is None:
         return None
+    roi_x0, roi_y0, roi_x1, roi_y1 = roi
 
     crop = gray[roi_y0:roi_y1, roi_x0:roi_x1]
     kernel = max(
@@ -1061,9 +1080,7 @@ def modal_close_glyph(
     difference = np.abs(crop.astype(np.int16) - background)
     mask = (difference >= MODAL_CLOSE_GLYPH_CONTRAST).astype(np.uint8)
     try:
-        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(
-            mask, 8,
-        )
+        count, labels, stats, _centroids = cv2.connectedComponentsWithStats(mask, 8)
     except cv2.error:
         return None
 
@@ -1074,40 +1091,21 @@ def modal_close_glyph(
     best_key: float | None = None
     best_point: tuple[float, float] | None = None
     for index in range(1, count):
-        x, y, width, height, area = (
-            int(value) for value in stats[index][:5]
-        )
+        x, y, width, height, area = (int(value) for value in stats[index][:5])
         if width <= 0 or height <= 0:
             continue
         # 贴住裁剪边界的是面板边框/圆角，不是按钮。
-        if (
-            x <= 1
-            or y <= 1
-            or x + width >= crop_width - 1
-            or y + height >= crop_height - 1
-        ):
+        if x <= 1 or y <= 1 or x + width >= crop_width - 1 or y + height >= crop_height - 1:
             continue
         side = max(width, height)
         if not (min_side * panel_width <= side <= max_side * panel_width):
             continue
-        aspect = width / float(height)
-        if not (min_aspect <= aspect <= max_aspect):
+        if not (min_aspect <= width / float(height) <= max_aspect):
             continue
-        fill = area / float(width * height)
-        if not (min_fill <= fill <= max_fill):
+        if not (min_fill <= area / float(width * height) <= max_fill):
             continue
         component = labels[y:y + height, x:x + width] == index
-        # Both diagonals must span the glyph. Text such as 「天」 also passes
-        # the size and fill tests but has horizontal strokes across its top.
-        rows, cols = np.indices(component.shape)
-        u = (cols + 0.5) / width
-        v = (rows + 0.5) / height
-        descending = np.abs(u - v) < 0.18
-        ascending = np.abs(1 - u - v) < 0.18
-        if np.count_nonzero(component & (descending | ascending)) < 0.80 * area:
-            continue
-        if any((component & diagonal).any(axis=1).mean() < 0.82
-               for diagonal in (ascending, descending)):
+        if not _is_diagonal_close_glyph(component, area):
             continue
         center_x = roi_x0 + x + width / 2.0
         center_y = roi_y0 + y + height / 2.0
@@ -1137,6 +1135,12 @@ def modal_close_point(
     With ``frame`` the position comes from the ✕ glyph itself and returns
     ``None`` when it cannot be located (never guess).  Without ``frame`` the
     legacy fixed inset is used, which stays for offline calibration only.
+
+    @param bbox Modal panel bounding box ``(left, top, width, height)`` in pixels.
+    @param width Frame width in pixels.
+    @param height Frame height in pixels.
+    @param frame Optional BGR screenshot enabling close-glyph detection.
+    @returns Normalized ``(x, y)`` click point, or ``None`` if unsafe or missing.
     """
     if bbox is None or width <= 0 or height <= 0:
         return None
@@ -1171,18 +1175,7 @@ def news_page_detected(ocr_text: object) -> bool:
     return any(keyword in text for keyword in NEWS_PAGE_SUPPORT_KEYWORDS)
 
 
-def _box_geometry(box) -> tuple[float, float, float, float] | None:
-    values = [getattr(box, key, None) for key in ("x", "y", "width", "height")]
-    if any(value is None for value in values):
-        raw = getattr(box, "box", None)
-        if raw is None or len(raw) < 4:
-            return None
-        values = list(raw[:4])
-    try:
-        x, y, width, height = (float(value) for value in values)
-    except (TypeError, ValueError):
-        return None
-    return x, y, width, height
+_box_geometry = ocr_box_geometry
 
 
 def news_back_point(
@@ -1263,6 +1256,11 @@ def modal_cancel_point(
     frame entirely: clicking 确认 on an unknown dialog would commit whatever it
     asks about. Among several candidates the lowest one wins, because dialog
     button rows sit at the bottom of the panel.
+
+    @param boxes Iterable of OCR boxes from the dimmed dialog frame.
+    @param frame_w Frame width in pixels.
+    @param frame_h Frame height in pixels.
+    @returns Normalized ``(x, y)`` center of the cancel button, or ``None``.
     """
     if not boxes or frame_w <= 0 or frame_h <= 0:
         return None
@@ -1271,11 +1269,12 @@ def modal_cancel_point(
     best_key: tuple[float, float] | None = None
     for box in boxes:
         name = normalize_ocr_text(getattr(box, "name", ""), alnum_only=True)
-        if not name or len(name) > MODAL_CANCEL_MAX_TEXT_LENGTH:
-            continue
-        if any(word in name for word in MODAL_CANCEL_FORBIDDEN_KEYWORDS):
-            continue
-        if not any(word in name for word in MODAL_CANCEL_KEYWORDS):
+        if (
+            not name
+            or len(name) > MODAL_CANCEL_MAX_TEXT_LENGTH
+            or any(word in name for word in MODAL_CANCEL_FORBIDDEN_KEYWORDS)
+            or not any(word in name for word in MODAL_CANCEL_KEYWORDS)
+        ):
             continue
         geometry = _box_geometry(box)
         if geometry is None:
@@ -1286,7 +1285,7 @@ def modal_cancel_point(
         try:
             confidence = float(getattr(box, "confidence", 1.0))
         except (TypeError, ValueError):
-            confidence = 1.0
+            confidence = 0.0
         if confidence < MODAL_CANCEL_MIN_CONFIDENCE:
             continue
         center_x = (x + box_width / 2) / float(frame_w)

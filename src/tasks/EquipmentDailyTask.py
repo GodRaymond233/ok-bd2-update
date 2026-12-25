@@ -32,22 +32,18 @@ from src.tasks.equipment_daily import (
     REFINE_MODE_OPTIONS,
     REFINE_MODE_RANDOM,
     REFINE_MODE_UNDER_17,
-    REFINE_SCORE_TEXT_BOUNDS,
     REFINE_SKIPPED,
     REFINE_STEP,
     REFINEMENT_BACK_POINT,
     SELECTION_BACK_POINT,
     EquipmentScreen,
-    RefinementConflict,
     badge_score_numbers,
     dismantle_check_point,
     dismantle_grade_points,
     equipment_daily_cycle,
     grid_blank_rows,
-    refinement_value,
     unprotected_gear,
 )
-from src.tasks.task_vision_mixin import TaskVisionMixin
 from src.utils import task_vision
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import read_template_image
@@ -59,7 +55,7 @@ DISMANTLE_SETTLE_WAITS = (0.5, 2.0, 4.0)
 ENHANCE_ENTRY_FAILED = object()
 
 
-class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
+class EquipmentDailyTask(BaseBD2Task):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = EQUIPMENT_DAILY_NAME
@@ -95,7 +91,6 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             "type": "drop_down",
             "options": list(REFINE_MODE_OPTIONS),
         }
-        self._init_vision_state()
         self._equipment_templates = {}
         self._grade_templates = {
             grade: read_template_image(path) for grade, path in DISMANTLE_GRADE_FILES.items()
@@ -113,7 +108,7 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
                 if not row or screen.row_amount(label) is not None:
                     continue
                 # 单独的 1 容易漏检。只复读本帧标签下方，避开右侧滑块和下方的报价。
-                values = self._quick_vision().ocr_boxes(
+                values = self._shared_vision().ocr_boxes(
                     frame, label, relative_roi=(0.305, row[1] + 0.012, 0.38, row[1] + 0.041),
                     target_height=0, ocr_scale=4, minimum_threshold=0.55, raise_on_error=True,
                 )
@@ -509,8 +504,6 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             capture_failure_frame(self, "dismantle_reward_mismatch", dialog.frame)
             self.operate_click(*cancel, name="取消品质未确认的分解", after_sleep=0.8)
             screen = self._read_equipment()
-            if screen is None:
-                return False
             if screen.selection_page is not None:
                 screen = self._leave_selection_page(screen)
                 if screen is None:
@@ -913,19 +906,32 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         return bool(confirmed), fresh
 
     def _refine_once(self, inventory, cycle, attempt=None):
+        under_17_only = self.config.get(REFINE_MODE_KEY) == REFINE_MODE_UNDER_17
+        max_score = 17 if under_17_only else MAX_REFINABLE_SCORE
+        filtered = self._prepare_refine_inventory(inventory, under_17_only)
+        if filtered is REFINE_SKIPPED:
+            return REFINE_SKIPPED
+        if filtered is None:
+            return False
+        refine = self._find_open_refine_page(filtered, cycle, under_17_only, max_score)
+        if refine is None:
+            return False
+        if equipment_daily_cycle() != cycle:
+            return False
+        return self._submit_refine_click(refine, cycle, attempt)
+
+    def _prepare_refine_inventory(self, inventory, under_17_only: bool):
         if getattr(inventory, "selection_page", None) is not None:
             inventory = self._leave_selection_page(inventory)
             if inventory is None:
-                return False
+                return None
             if not inventory.equipment_grid_visible:
                 inventory = self._open_inventory()
                 if inventory is None:
                     self.info_set(REFINE_STEP, "退出选择页后未能重新打开装备背包")
-                    return False
-        under_17_only = self.config.get(REFINE_MODE_KEY) == REFINE_MODE_UNDER_17
-        max_score = 17 if under_17_only else MAX_REFINABLE_SCORE
+                    return None
         if not self._apply_refinement_filter(inventory, under_17_only):
-            return False
+            return None
         empty_frames = 0
 
         def filtered_grid(screen):
@@ -943,102 +949,118 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         if filtered is None:
             self.info_set(REFINE_STEP, "未确认筛选后的装备列表")
             self._close_equipment_filter(self._read_equipment())
-            return False
+            return None
         if empty_frames >= 2:
             return REFINE_SKIPPED
+        return filtered
 
+    def _pick_refine_candidate(
+        self, filtered, under_17_only: bool, max_score: int, tried: list, rescan_available: bool,
+    ):
+        force_scan = False
+        while True:
+            candidates = [] if force_scan else [
+                (score, point) for score, point in filtered.scored_gear()
+                if score <= max_score and not self._same_gear_cell(point, tried)
+            ]
+            from_local_scan = not candidates
+            if from_local_scan:
+                candidates = self._scan_scored_gear(filtered, max_score, tried)
+            if candidates:
+                score, gear_point = candidates[0]
+            elif (under_17_only and filtered.first_equipment_cell
+                  and not self._same_gear_cell(filtered.first_equipment_cell, tried)):
+                score, gear_point = None, filtered.first_equipment_cell
+                from_local_scan = False
+            else:
+                self.info_set(REFINE_STEP, f"筛选列表未识别到 6～{max_score} 分的可用装备")
+                return None, None, None, filtered, rescan_available, from_local_scan
+            original = filtered.gear_retry_images(gear_point)
+            if not from_local_scan:
+                return score, gear_point, original, filtered, rescan_available, from_local_scan
+            confirmed, fresh = self._confirm_scanned_gear(filtered, gear_point, original)
+            if confirmed:
+                return score, gear_point, original, fresh, rescan_available, from_local_scan
+            if not (rescan_available and fresh.equipment_grid_visible
+                    and fresh.inventory == filtered.inventory):
+                self.info_set(REFINE_STEP, "复扫后背包或网格仍在变化，未点击装备")
+                return None, None, None, fresh, rescan_available, from_local_scan
+            rescan_available = False
+            filtered = fresh
+            force_scan = True
+
+    def _open_refine_gear_detail(
+        self, filtered, cycle, gear_point, score, original, from_local_scan, retry_available,
+    ):
+        try:
+            self.operate_click(*gear_point, name="查看筛选后的装备", after_sleep=0.5,
+                               require_fresh_target=True)
+            detail = self._wait_gear_detail()
+            if detail is None and retry_available:
+                view = self._check_gear_retry(filtered.inventory, gear_point, score, original,
+                                              require_local_badge=from_local_scan)
+                if view is None:
+                    return None, retry_available
+                if view.detail_refine:
+                    detail = view
+                elif view.detail_close:
+                    detail = self._wait_gear_detail()
+                elif equipment_daily_cycle() == cycle:
+                    retry_available = False
+                    self.operate_click(*gear_point, name="重新查看原格装备", after_sleep=0.5,
+                                       require_fresh_target=True)
+                    detail = self._wait_gear_detail()
+                else:
+                    self.info_set(REFINE_STEP, "日常周期已变更，未补点")
+                    return None, retry_available
+        except InputTargetChanged:
+            self.info_set(REFINE_STEP, "查看装备前输入环境变化，本次点击未发送")
+            return None, retry_available
+        if detail is None:
+            self.info_set(REFINE_STEP, "未打开装备详情，已停止查看装备")
+        return detail, retry_available
+
+    def _find_open_refine_page(self, filtered, cycle, under_17_only: bool, max_score: int):
         tried = []
         retry_available = True
         rescan_available = True
         for _ in range(3):
-            force_scan = False
-            while True:
-                candidates = [] if force_scan else [
-                    (score, point) for score, point in filtered.scored_gear()
-                    if score <= max_score and not self._same_gear_cell(point, tried)
-                ]
-                from_local_scan = not candidates
-                if from_local_scan:
-                    candidates = self._scan_scored_gear(filtered, max_score, tried)
-                if candidates:
-                    score, gear_point = candidates[0]
-                elif (under_17_only and filtered.first_equipment_cell
-                      and not self._same_gear_cell(filtered.first_equipment_cell, tried)):
-                    score, gear_point = None, filtered.first_equipment_cell
-                    from_local_scan = False
-                else:
-                    self.info_set(REFINE_STEP, f"筛选列表未识别到 6～{max_score} 分的可用装备")
-                    return False
-                original = filtered.gear_retry_images(gear_point)
-                if not from_local_scan:
-                    break
-                confirmed, fresh = self._confirm_scanned_gear(filtered, gear_point, original)
-                if confirmed:
-                    filtered = fresh
-                    break
-                if not (rescan_available and fresh.equipment_grid_visible
-                        and fresh.inventory == filtered.inventory):
-                    self.info_set(REFINE_STEP, "复扫后背包或网格仍在变化，未点击装备")
-                    return False
-                rescan_available = False
-                filtered = fresh
-                force_scan = True
+            score, gear_point, original, filtered, rescan_available, from_local_scan = (
+                self._pick_refine_candidate(
+                    filtered, under_17_only, max_score, tried, rescan_available,
+                )
+            )
+            if gear_point is None:
+                return None
             tried.append(gear_point)
-            try:
-                self.operate_click(*gear_point, name="查看筛选后的装备", after_sleep=0.5,
-                                   require_fresh_target=True)
-                detail = self._wait_gear_detail()
-                if detail is None and retry_available:
-                    view = self._check_gear_retry(filtered.inventory, gear_point, score, original,
-                                                  require_local_badge=from_local_scan)
-                    if view is None:
-                        return False
-                    if view.detail_refine:
-                        detail = view
-                    elif view.detail_close:
-                        detail = self._wait_gear_detail()
-                    elif equipment_daily_cycle() == cycle:
-                        retry_available = False
-                        self.operate_click(*gear_point, name="重新查看原格装备", after_sleep=0.5,
-                                           require_fresh_target=True)
-                        detail = self._wait_gear_detail()
-                    else:
-                        self.info_set(REFINE_STEP, "日常周期已变更，未补点")
-                        return False
-            except InputTargetChanged:
-                self.info_set(REFINE_STEP, "查看装备前输入环境变化，本次点击未发送")
-                return False
+            detail, retry_available = self._open_refine_gear_detail(
+                filtered, cycle, gear_point, score, original, from_local_scan, retry_available,
+            )
             if detail is None:
-                self.info_set(REFINE_STEP, "未打开装备详情，已停止查看装备")
-                return False
+                return None
             if not detail.detail_refine:
                 filtered = self._close_equipment_detail(detail)
                 if filtered is None or not filtered.equipment_grid_visible:
-                    return False
+                    return None
                 continue
             self.operate_click(*detail.detail_refine, name="打开精炼装备分数", after_sleep=0.6)
-            try:
-                refine = self._wait_equipment(
-                    lambda screen: screen.refine_maxed or screen.refine_ready is not None
-                )
-            except RefinementConflict as error:
-                self.info_set(REFINE_STEP, str(error))
-                return False
+            refine = self._wait_equipment(
+                lambda screen: screen.refine_maxed or screen.refine_ready is not None
+            )
             if refine is None:
                 self.info_set(REFINE_STEP, "未确认精炼页面状态")
-                return False
+                return None
             if not refine.refine_maxed:
-                break
+                return refine
             self.info_set(REFINE_STEP, "精炼页显示已达到最大强化级别，换下一件")
             filtered = self._leave_refinement(refine)
             if filtered is not None and filtered.detail_close:
                 filtered = self._close_equipment_detail(filtered)
             if filtered is None or not filtered.equipment_grid_visible:
-                return False
-        else:
-            return False
-        if equipment_daily_cycle() != cycle:
-            return False
+                return None
+        return None
+
+    def _submit_refine_click(self, refine, cycle, attempt):
         # 不核对所需材料、金币消耗，点击后也不对比余额：读数稍有出入或重复都会误判而放弃。
         # 精炼页和亮着的按钮确认后只点一次精炼，随后退出精炼页。
         point = refine.refine_ready
@@ -1155,22 +1177,6 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
             return None
         return self._wait_equipment(lambda view: view.equipment_grid_visible)
 
-    def _read_refinement_badges(self, screen, expected_score):
-        scores = []
-        has_crop = False
-        number = r"[0-9]{1,2}"
-        badges = screen.refinement_score_badges()
-        for bounds, badge in zip(REFINE_SCORE_TEXT_BOUNDS, badges, strict=True):
-            # The stylized badge can be detected at one image scale only.
-            full = screen.matches(number, bounds)
-            boxes = self.ocr(frame=badge, threshold=0.55, name="精炼装备分数徽章")
-            crop = EquipmentScreen(badge, boxes).matches(number, (0, 0, 1, 1))
-            has_crop |= bool(crop)
-            scores.append(refinement_value("精炼徽章", (int(m[0]) for m, _ in full + crop)))
-        if not has_crop:
-            refinement_value("背包与精炼徽章", [expected_score, *scores])
-        return tuple(scores)
-
     def _leave_refinement(self, screen):
         def left_forge(view):
             return not view.refinement_page and (view.detail_close or view.dismantle_entry)
@@ -1240,6 +1246,10 @@ class EquipmentDailyTask(TaskVisionMixin, BaseBD2Task):
         return False
 
     def run(self):
+        """Run daily equipment enhancement/dismantle and refine steps.
+
+        @returns True when finished or already reconciled, False on failure.
+        """
         if not bool(self.config.get("启用", True)):
             return self._fail("任务未启用")
         cycle = equipment_daily_cycle()

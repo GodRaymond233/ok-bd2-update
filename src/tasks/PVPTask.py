@@ -32,7 +32,7 @@ from src.tasks.challenge_page import (
     read_screen,
     return_from_challenge,
 )
-from src.tasks.map_trade.models import MatchResult, TemplateSpec
+from src.tasks.map_trade.models import TemplateSpec
 from src.tasks.pvp_background import (
     BACKGROUND_INDICATOR_FALLBACK_POINT,
     BACKGROUND_INDICATOR_ROI,
@@ -48,8 +48,8 @@ from src.tasks.pvp_background import (
 )
 from src.tasks.pvp_battle_menu import BACKGROUND, FREE, START_BUTTON, BattleMenu, is_pvp_formation
 from src.tasks.run_history import BEIJING_TZ, pvp_settlement_end_ts
+from src.tasks.task_vision_mixin import TaskVisionMixin
 from src.ui.text import tr
-from src.utils import task_vision
 from src.utils.calibration import FHD_1080, HD_720, QHD_1440
 from src.utils.cartridge_quick_switch import (
     BATTLE_GAMEPLAY_CATEGORY_LABEL,
@@ -60,7 +60,6 @@ from src.utils.cartridge_quick_switch import (
 )
 from src.utils.home_confirmation import (
     HOME_DIMMED_P95_THRESHOLD_DEFAULT,
-    HOME_GACHA_OCR_REFERENCE_ROI,
     home_popup_kind,
     home_popup_target,
 )
@@ -78,7 +77,7 @@ ENTRY_REFERENCE_WIDTH = QHD_1440.width
 ENTRY_REFERENCE_HEIGHT = QHD_1440.height
 # 参考系约定：*_SCREEN_* 常量与 *_CLICK_REFERENCE 由 _click_screen_reference /
 # _screen_reference_* 按 2560×1440（QHD_1440）归一；带 OCR_REFERENCE_ROI 且经
-# _mf_roi 消费的常量是 1280×720（HD_720）参考；其余 *_REFERENCE_* 为 1920×1080。
+# _hd720_to_fhd_roi 消费的常量是 1280×720（HD_720）参考；其余 *_REFERENCE_* 为 1920×1080。
 PVP_RESULT_SCREEN_ROI = (932, 368, 699, 704)  # 2560×1440 参考
 PVP_RESULT_CLOSE_SCREEN_POINT = (1585, 410)  # 2560×1440 参考
 PVP_FAILURE_LEAVE_REFERENCE_ROI = (696, 952, 535, 87)  # 1920×1080 参考
@@ -130,7 +129,6 @@ _MISSING_HOME_FRAMES = 3
 # in. Waiting for a fresh frame avoids clicking a stale/transient OCR result.
 PVP_RANK_CONFIRM_SETTLE_SECONDS = 1.5
 PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS = 2.0
-HOME_GACHA_OCR_ROI = HOME_GACHA_OCR_REFERENCE_ROI
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
 
@@ -147,56 +145,9 @@ def _background_day(record):
     return None
 
 
-class PVPTask(BaseBD2Task):
+class PVPTask(TaskVisionMixin, BaseBD2Task):
     waits_for_login = True
-    status_keys = [
-        "启用",
-        "状态",
-        "当前阶段",
-        "目标倍率",
-        "PVP 结算休战",
-        "主页抽抽乐 OCR 尝试",
-        "主页亮度p95",
-        "主页抽抽乐 OCR",
-        "快速切换按钮",
-        "卡带选择页 OCR",
-        "卡带选择页 OCR 命中",
-        "战斗玩法游戏卡带 OCR",
-        "战斗玩法类别高亮",
-        "PVP 箱庭",
-        "PVP 入场特殊页面模式",
-        "PVP 入场特殊页面 OCR",
-        "PVP 箱庭感叹号",
-        "PVP 舞台",
-        "PVP 自动战斗 OCR",
-        "PVP 自动战斗点击",
-        "PVP 免费AP",
-        "PVP 后台进度",
-        "PVP 后台战报",
-        "PVP 倍率 OCR",
-        "PVP 开始战斗 OCR",
-        "PVP 战斗中 OCR",
-        "PVP 结算 OCR",
-        "PVP 结算命中",
-        "PVP 离开 OCR",
-        "PVP 离开点击",
-        "PVP 升降级确认 OCR",
-        "PVP 升降级确认",
-        "PVP 升降级确认稳定",
-        "PVP 返回主页",
-        "PVP AP不足 OCR",
-        "匹配错误",
-        "Log",
-        "Warning",
-        "Error",
-    ]
-
-    status_key_labels = {
-        "快速切换按钮": "快速切换按钮模板",
-        "PVP 箱庭": "PVP 箱庭模板",
-        "PVP 舞台": "PVP 舞台模板",
-    }
-
+    match_min_size = 5
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "镜中之战"
@@ -206,10 +157,7 @@ class PVPTask(BaseBD2Task):
         self.group_icon = FluentIcon.CALENDAR
         # 随「每日结算」在日常页统一编排与配置，任务页隐藏独立入口但保留注册供批次与后台巡检调用。
         self.visible = False
-        self._templates: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
-        self._missing_template_names: set[str] = set()
-        self._match_error_names: set[str] = set()
-        self._match_pause_until = 0.0
+        self._init_vision_state()
         self.default_config.update(
             {
                 "启用": True,
@@ -297,6 +245,10 @@ class PVPTask(BaseBD2Task):
         )
 
     def run(self):
+        """Run Mirror Wars (PVP) using background or foreground battle flow.
+
+        @returns True when finished, disabled, or safely deferred, False on failure.
+        """
         if not bool(self.config.get("启用", True)):
             self.info_set("状态", "镜中之战已禁用。")
             self.log_info("镜中之战已禁用。")
@@ -528,7 +480,7 @@ class PVPTask(BaseBD2Task):
         return "done" if self.background_pvp_verified() else "pending"
 
     def _read_background_indicator(self, frame):
-        vision = self._quick_vision()
+        vision = self._shared_vision()
         try:
             boxes = vision.ocr_boxes(
                 frame, "PVP 后台进度", relative_roi=BACKGROUND_INDICATOR_ROI,
@@ -642,7 +594,7 @@ class PVPTask(BaseBD2Task):
             deadline = monotonic() + 6.0
             while monotonic() < deadline:
                 frame = self.capture_frame()
-                boxes = self._quick_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
+                boxes = self._shared_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
                 text = normalize_ocr_text(" ".join(box.name for box in boxes))
                 # A different background mode may rotate into the shared icon.
                 h, w = frame.shape[:2]
@@ -667,7 +619,7 @@ class PVPTask(BaseBD2Task):
                 fresh = self.capture_frame()
                 if fresh is None:
                     return False
-                fresh_boxes = self._quick_vision().ocr_boxes(
+                fresh_boxes = self._shared_vision().ocr_boxes(
                     fresh, "PVP 后台战报", target_height=1080,
                 )
                 fh, fw = fresh.shape[:2]
@@ -735,7 +687,7 @@ class PVPTask(BaseBD2Task):
                 home_frames = 0
             self.sleep(.4)
             frame = self.capture_frame()
-            boxes = self._quick_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
+            boxes = self._shared_vision().ocr_boxes(frame, "PVP 后台战报", target_height=1080)
             text = normalize_ocr_text(" ".join(box.name for box in boxes))
         if not closed:
             return "close_failed"
@@ -944,13 +896,9 @@ class PVPTask(BaseBD2Task):
             if now > end_at:
                 break
             frame = self.capture_frame()
-            boxes = self._pvp_special_page_ocr_boxes(
-                frame,
-                name=f"{phase}特殊页面",
-            )
+            boxes = self._pvp_special_page_ocr_boxes(frame, name=f"{phase}特殊页面")
             text, action_name, target_box = self._pvp_special_page_action(
-                boxes,
-                allow_season_reward=True,
+                boxes, allow_season_reward=True,
             )
             last_text = text or last_text
             self.info_set(f"{phase}特殊页面 OCR", text or "-")
@@ -958,84 +906,37 @@ class PVPTask(BaseBD2Task):
                 title in self._normalize_text(text) for title in RANK_OVERLAY_TITLES
             )
             if from_cart:
-                layout = read_layout(frame, boxes)
-                hints = sum(label in text for label in (
-                    BATTLE_GAMEPLAY_CATEGORY_LABEL, LIFE_GAMEPLAY_CATEGORY_LABEL, "查看战场奖励",
-                ))
-                # 全图可能漏掉整排页签，放行背景奖牌或点击特殊页之前再查面板区域。
-                ready_to_accept = (hub_candidate_at is not None
-                                   and now - hub_candidate_at >= PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS)
-                ready_to_press = action_name is not None and action_name == candidate
-                if layout is None and (hints or ready_to_accept or ready_to_press):
-                    layout = self.quick_switch_panel().observe(
-                        frame, BATTLE_GAMEPLAY_CATEGORY_LABEL,
+                panel_visible, initial_panel, same_panel_reads, cart_busy, last_hub_score = (
+                    self._check_cart_panel_overlay(
+                        frame, boxes, text, now,
+                        hub_candidate_at=hub_candidate_at,
+                        action_name=action_name,
+                        candidate=candidate,
+                        has_rank_overlay=has_rank_overlay,
+                        initial_panel=initial_panel,
+                        same_panel_reads=same_panel_reads,
                     )
-                panel_visible = layout is not None or hints >= 2
-                loading = self._passes(self._match(frame, LOADING_TEMPLATE), LOADING_TEMPLATE)
-                if (not layout or not initial_panel or loading or has_rank_overlay or action_name
-                        or layout.pinned_slots
-                        or abs(layout.row.y - initial_panel.row.y) > .012
-                        or not self.quick_switch_panel().confirms(
-                            layout, BATTLE_GAMEPLAY_CATEGORY_LABEL,
-                        )):
-                    initial_panel = None
-                else:
-                    same_panel_reads += 1
-                if panel_visible or loading:
+                )
+                if cart_busy:
                     candidate = hub_candidate_at = None
-                    last_hub_score = self._match(frame, PVP_MEDALS_TEMPLATE).score
-                    self._log_cart_panel(
-                        "加载中" if loading else "面板仍在", layout, last_hub_score,
-                    )
                     self.sleep(interval)
                     continue
                 if monotonic() > end_at:
                     break
             if action_name or has_rank_overlay:
                 hub_candidate_at = None
-                stable_page = candidate == action_name and action_name is not None
-                candidate = action_name
-                if (
-                    stable_page
-                    and presses.get(action_name, 0) < 2
-                    and now - pressed_at.get(action_name, float("-inf"))
-                    >= PVP_RANK_PAGE_AFTER_CLICK_SECONDS
-                    and target_box is not None
-                    and action_count < RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS * 2
-                ):
-                    point = self._ocr_box_center(target_box)
-                    if point is not None:
-                        frame_height, frame_width = frame.shape[:2]
-                        self.info_set("当前阶段", f"处理 {phase}{action_name}")
-                        after_sleep = (
-                            PVP_SEASON_REWARD_AFTER_CLICK_SECONDS
-                            if action_name in (
-                                "赛季奖励", FIEND_HUNT_REWARD_TITLE, GOLDEN_ARENA_REWARD_TITLE,
-                            )
-                            else PVP_RANK_PAGE_AFTER_CLICK_SECONDS
-                        )
-                        try:
-                            input_retry.call(
-                                self.operate_click,
-                                max(0.0, min(1.0, point[0] / max(1, frame_width))),
-                                max(0.0, min(1.0, point[1] / max(1, frame_height))),
-                                after_sleep=after_sleep,
-                                require_fresh_target=True,
-                            )
-                        except InputTargetChanged as error:
-                            if not input_retry.allow(error):
-                                raise
-                            candidate = None
-                            self.sleep(interval)
-                            continue
-                        input_retry = UnsentInputRetry()
-                        presses[action_name] = presses.get(action_name, 0) + 1
-                        pressed_at[action_name] = now
-                        action_count += 1
-                        if not from_cart:
-                            end_at = max(end_at, monotonic() + max(0.0, timeout))
-                        candidate = None
-                        continue
+                candidate, pressed, action_count, end_at, input_retry = (
+                    self._try_clear_pvp_special_page(
+                        frame, phase=phase, action_name=action_name,
+                        target_box=target_box, candidate=candidate,
+                        presses=presses, pressed_at=pressed_at,
+                        action_count=action_count, now=now,
+                        from_cart=from_cart, end_at=end_at, timeout=timeout,
+                        input_retry=input_retry,
+                    )
+                )
+                if pressed:
+                    continue
                 # The hub artwork can remain visible behind these overlays. Never
                 # accept its template from a frame that contains a special page.
                 self.sleep(interval)
@@ -1044,26 +945,11 @@ class PVPTask(BaseBD2Task):
             candidate = None
             if entry_ready is not None and entry_ready(frame):
                 return True
-            self.info_set("当前阶段", "确认 PVP 箱庭")
-            hub = self._match(frame, PVP_MEDALS_TEMPLATE)
-            last_hub_score = hub.score
-            self.info_set("PVP 箱庭", f"{hub.score:.3f}")
-            if self._passes(hub, PVP_MEDALS_TEMPLATE):
-                if hub_candidate_at is None:
-                    hub_candidate_at = now
-                stable_seconds = now - hub_candidate_at
-                self.info_set(
-                    "当前阶段",
-                    (
-                        "确认 PVP 箱庭并观察特殊页面 "
-                        f"{stable_seconds:.1f}/{PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS:.1f}秒"
-                    ),
-                )
-                if stable_seconds >= PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS:
-                    return True
-            else:
-                hub_candidate_at = None
-
+            accepted, last_hub_score, hub_candidate_at = self._observe_pvp_hub_stability(
+                frame, now, hub_candidate_at,
+            )
+            if accepted:
+                return True
             self.sleep(interval)
 
         self.info_set(f"{phase}特殊页面 OCR", last_text or "-")
@@ -1081,6 +967,132 @@ class PVPTask(BaseBD2Task):
         )
         self._save_flow_diagnostic(diagnostic)
         return False
+
+    def _check_cart_panel_overlay(
+        self,
+        frame,
+        boxes,
+        text: str,
+        now: float,
+        *,
+        hub_candidate_at: float | None,
+        action_name: str | None,
+        candidate: str | None,
+        has_rank_overlay: bool,
+        initial_panel,
+        same_panel_reads: int,
+    ):
+        layout = read_layout(frame, boxes)
+        hints = sum(label in text for label in (
+            BATTLE_GAMEPLAY_CATEGORY_LABEL, LIFE_GAMEPLAY_CATEGORY_LABEL, "查看战场奖励",
+        ))
+        # 全图可能漏掉整排页签，放行背景奖牌或点击特殊页之前再查面板区域。
+        ready_to_accept = (hub_candidate_at is not None
+                           and now - hub_candidate_at >= PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS)
+        ready_to_press = action_name is not None and action_name == candidate
+        if layout is None and (hints or ready_to_accept or ready_to_press):
+            layout = self.quick_switch_panel().observe(
+                frame, BATTLE_GAMEPLAY_CATEGORY_LABEL,
+            )
+        panel_visible = layout is not None or hints >= 2
+        loading = self._passes(self._match(frame, LOADING_TEMPLATE), LOADING_TEMPLATE)
+        if (not layout or not initial_panel or loading or has_rank_overlay or action_name
+                or layout.pinned_slots
+                or abs(layout.row.y - initial_panel.row.y) > .012
+                or not self.quick_switch_panel().confirms(
+                    layout, BATTLE_GAMEPLAY_CATEGORY_LABEL,
+                )):
+            initial_panel = None
+        else:
+            same_panel_reads += 1
+        if panel_visible or loading:
+            last_hub_score = self._match(frame, PVP_MEDALS_TEMPLATE).score
+            self._log_cart_panel(
+                "加载中" if loading else "面板仍在", layout, last_hub_score,
+            )
+            return panel_visible, initial_panel, same_panel_reads, True, last_hub_score
+        return panel_visible, initial_panel, same_panel_reads, False, -1.0
+
+    def _try_clear_pvp_special_page(
+        self,
+        frame,
+        *,
+        phase: str,
+        action_name: str | None,
+        target_box,
+        candidate: str | None,
+        presses: dict[str, int],
+        pressed_at: dict[str, float],
+        action_count: int,
+        now: float,
+        from_cart: bool,
+        end_at: float,
+        timeout: float,
+        input_retry: UnsentInputRetry,
+    ):
+        stable_page = candidate == action_name and action_name is not None
+        if (
+            not stable_page
+            or presses.get(action_name, 0) >= 2
+            or now - pressed_at.get(action_name, float("-inf"))
+            < PVP_RANK_PAGE_AFTER_CLICK_SECONDS
+            or target_box is None
+            or action_count >= RECENT_CARTRIDGE_SPECIAL_PAGE_MAX_ACTIONS * 2
+        ):
+            return action_name, False, action_count, end_at, input_retry
+        point = self._ocr_box_center(target_box)
+        if point is None:
+            return action_name, False, action_count, end_at, input_retry
+        frame_height, frame_width = frame.shape[:2]
+        self.info_set("当前阶段", f"处理 {phase}{action_name}")
+        after_sleep = (
+            PVP_SEASON_REWARD_AFTER_CLICK_SECONDS
+            if action_name in (
+                "赛季奖励", FIEND_HUNT_REWARD_TITLE, GOLDEN_ARENA_REWARD_TITLE,
+            )
+            else PVP_RANK_PAGE_AFTER_CLICK_SECONDS
+        )
+        try:
+            input_retry.call(
+                self.operate_click,
+                max(0.0, min(1.0, point[0] / max(1, frame_width))),
+                max(0.0, min(1.0, point[1] / max(1, frame_height))),
+                after_sleep=after_sleep,
+                require_fresh_target=True,
+            )
+        except InputTargetChanged as error:
+            if not input_retry.allow(error):
+                raise
+            return None, False, action_count, end_at, input_retry
+        presses[action_name] = presses.get(action_name, 0) + 1
+        pressed_at[action_name] = now
+        action_count += 1
+        if not from_cart:
+            end_at = max(end_at, monotonic() + max(0.0, timeout))
+        return None, True, action_count, end_at, UnsentInputRetry()
+
+    def _observe_pvp_hub_stability(
+        self,
+        frame,
+        now: float,
+        hub_candidate_at: float | None,
+    ) -> tuple[bool, float, float | None]:
+        self.info_set("当前阶段", "确认 PVP 箱庭")
+        hub = self._match(frame, PVP_MEDALS_TEMPLATE)
+        self.info_set("PVP 箱庭", f"{hub.score:.3f}")
+        if not self._passes(hub, PVP_MEDALS_TEMPLATE):
+            return False, hub.score, None
+        if hub_candidate_at is None:
+            hub_candidate_at = now
+        stable_seconds = now - hub_candidate_at
+        self.info_set(
+            "当前阶段",
+            (
+                "确认 PVP 箱庭并观察特殊页面 "
+                f"{stable_seconds:.1f}/{PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS:.1f}秒"
+            ),
+        )
+        return stable_seconds >= PVP_HUB_SPECIAL_PAGE_GRACE_SECONDS, hub.score, hub_candidate_at
 
     def _clear_pvp_hub_notice_if_present(self) -> None:
         frame = self.capture_frame()
@@ -1156,7 +1168,7 @@ class PVPTask(BaseBD2Task):
         return self._submit_auto_battle(multiplier)
 
     def _open_battle_menu(self):
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._hd720_to_fhd_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
         # 2026-09 客户端改版把按钮热区收到图标/背板上（RPT-20260905-201103），
         # OCR 标签中心点击不再打开弹窗；先点校准图标位，未验证到弹窗再兜底
         # 标签中心。BUG-20260906-01：网络波动会整枪吞掉点击，两级各一枪仍
@@ -1216,7 +1228,7 @@ class PVPTask(BaseBD2Task):
     def _submit_auto_battle(self, multiplier):
         if not self._open_battle_menu():
             return "failed", multiplier
-        background = bool(self.config.get("PVP 后台模式"))
+        background = self.cfg_bool("PVP 后台模式", False)
         free_only = not self._allow_paid_cocktail()
         balance = self._confirm_free_ap_balance() if free_only else None
         if free_only and not balance:
@@ -1316,52 +1328,47 @@ class PVPTask(BaseBD2Task):
         frame = None
         while monotonic() <= deadline:
             frame = self.capture_frame()
-            if frame is not None:
-                battle_text = self._ocr_text(
-                    frame,
-                    name="PVP 战斗中",
-                    roi=self._mf_roi(*PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI),
-                )
-                if self._matches_any(battle_text, [PVP_BATTLE_ONGOING_PATTERN]):
-                    self.info_set("PVP 战斗中 OCR", battle_text)
-                    return "started"
+            battle_text = self._ocr_text(
+                frame,
+                name="PVP 战斗中",
+                roi=self._hd720_to_fhd_roi(*PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI),
+            )
+            if self._matches_any(battle_text, [PVP_BATTLE_ONGOING_PATTERN]):
+                self.info_set("PVP 战斗中 OCR", battle_text)
+                return "started"
 
-                ap_text = self._ocr_text(frame, name="PVP AP不足")
-                if self._matches_any(ap_text, [PVP_BATTLE_ONGOING_PATTERN]):
-                    return "started"
-                if self._matches_any(ap_text, [PVP_AP_SHORTAGE_PATTERN]):
-                    self.info_set("PVP AP不足 OCR", ap_text)
-                    if multiplier > 1:
-                        return "ap_shortage"
-                    return "ap_depleted"
+            ap_text = self._ocr_text(frame, name="PVP AP不足")
+            if self._matches_any(ap_text, [PVP_BATTLE_ONGOING_PATTERN]):
+                return "started"
+            if self._matches_any(ap_text, [PVP_AP_SHORTAGE_PATTERN]):
+                self.info_set("PVP AP不足 OCR", ap_text)
+                return "ap_shortage" if multiplier > 1 else "ap_depleted"
 
-                result_hits = self._ocr_pattern_match_count(
-                    ap_text, self._pvp_result_patterns(),
+            result_hits = self._ocr_pattern_match_count(
+                ap_text, self._pvp_result_patterns(),
+            )
+            if result_hits >= 4:
+                return "started"
+            now = monotonic()
+            state = None
+            if now - started >= 3 and not self._allow_paid_cocktail():
+                menu = self._ocr_text(
+                    frame, name="PVP 开战菜单复核",
+                    roi=self._hd720_to_fhd_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI),
                 )
-                if result_hits >= 4:
-                    return "started"
-                now = monotonic()
-                state = None
-                if now - started >= 3 and not self._allow_paid_cocktail():
-                    menu = self._ocr_text(
-                        frame, name="PVP 开战菜单复核",
-                        roi=self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI),
+                if "鲜血鸡尾酒" in normalize_ocr_text(menu):
+                    button = self._ocr_text(
+                        frame, name="PVP 开战按钮复核",
+                        roi=self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI),
                     )
-                    if "鲜血鸡尾酒" in normalize_ocr_text(menu):
-                        button = self._ocr_text(
-                            frame, name="PVP 开战按钮复核",
-                            roi=self._screen_reference_roi_to_reference_roi(PVP_BATTLE_START_SCREEN_ROI),
-                        )
-                        if re.fullmatch(START_BUTTON, normalize_ocr_text(button)):
-                            state = "popup_stuck"
-                    elif "自动战斗" in ap_text and self._formation_return_arrow(frame) is not None:
-                        state = "formation"
-                if state != previous:
-                    previous, since = state, now
-                elif state and now - since >= 1:
-                    return state
-            else:
-                previous = None
+                    if re.fullmatch(START_BUTTON, normalize_ocr_text(button)):
+                        state = "popup_stuck"
+                elif "自动战斗" in ap_text and self._formation_return_arrow(frame) is not None:
+                    state = "formation"
+            if state != previous:
+                previous, since = state, now
+            elif state and now - since >= 1:
+                return state
 
             self.sleep(0.5)
 
@@ -1377,7 +1384,10 @@ class PVPTask(BaseBD2Task):
         return "failed"
 
     def _allow_paid_cocktail(self) -> bool:
-        return bool(self.config.get("允许使用非免费鸡尾酒") and not self.config.get("PVP 后台模式"))
+        return bool(
+            self.cfg_bool("允许使用非免费鸡尾酒", False)
+            and not self.cfg_bool("PVP 后台模式", False)
+        )
 
     def _skip_cocktail_battle(self, reason: str, *, depleted: bool = False) -> str:
         """Cancel the automatic battle menu and confirm home before recording a skip."""
@@ -1410,7 +1420,7 @@ class PVPTask(BaseBD2Task):
         return "free_ap_unavailable"
 
     def _leave_unstarted_battle(self) -> bool:
-        menu_roi = self._mf_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
+        menu_roi = self._hd720_to_fhd_roi(*PVP_AUTO_BATTLE_MENU_OCR_REFERENCE_ROI)
         cancel_roi = self._screen_reference_roi_to_reference_roi(PVP_AUTO_BATTLE_CANCEL_SCREEN_ROI)
         frame = self.capture_frame()
         for _ in range(2):
@@ -1523,7 +1533,7 @@ class PVPTask(BaseBD2Task):
                 [r"设置.*鲜血鸡尾酒.*消耗量|鲜血鸡尾酒.*消耗量"],
                 timeout=8.0,
                 name="PVP 倍率设置",
-                roi=self._mf_roi(*PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI),
+                roi=self._hd720_to_fhd_roi(*PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI),
             )
             if found:
                 return True
@@ -1582,7 +1592,7 @@ class PVPTask(BaseBD2Task):
             [r"^(?:[1-9]|[1-3][0-9]|40)$"],
             timeout=0.8,
             name="PVP 倍率设置值",
-            roi=self._mf_roi(*PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI),
+            roi=self._hd720_to_fhd_roi(*PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI),
             normalize_multiplier=True,
         )
         return int(text) if found else None
@@ -1603,7 +1613,7 @@ class PVPTask(BaseBD2Task):
                 [r"设置.*鲜血鸡尾酒.*消耗量|鲜血鸡尾酒.*消耗量"],
                 timeout=1.0,
                 name="PVP 倍率设置",
-                roi=self._mf_roi(*PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI),
+                roi=self._hd720_to_fhd_roi(*PVP_MULTIPLIER_SETTING_OCR_REFERENCE_ROI),
             )
             if not dialog_open:
                 break
@@ -1632,7 +1642,7 @@ class PVPTask(BaseBD2Task):
             [rf"^{multiplier}$", rf"^{multiplier}倍$"],
             timeout=timeout,
             name="PVP 倍率",
-            roi=self._mf_roi(*PVP_MULTIPLIER_OCR_REFERENCE_ROI),
+            roi=self._hd720_to_fhd_roi(*PVP_MULTIPLIER_OCR_REFERENCE_ROI),
             normalize_multiplier=True,
         )
         self.info_set("PVP 倍率 OCR", text or "-")
@@ -1643,7 +1653,7 @@ class PVPTask(BaseBD2Task):
             [rf"^{multiplier}$", rf"^{multiplier}倍$"],
             timeout=0.8,
             name="PVP 倍率设置值",
-            roi=self._mf_roi(*PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI),
+            roi=self._hd720_to_fhd_roi(*PVP_MULTIPLIER_SETTING_VALUE_OCR_REFERENCE_ROI),
             normalize_multiplier=True,
         )
         self.info_set("PVP 倍率 OCR", text or "-")
@@ -1661,7 +1671,7 @@ class PVPTask(BaseBD2Task):
             extra_wait_patterns=[
                 (
                     PVP_BATTLE_ONGOING_PATTERN,
-                    self._mf_roi(*PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI),
+                    self._hd720_to_fhd_roi(*PVP_BATTLE_ONGOING_OCR_REFERENCE_ROI),
                     "PVP 战斗中 OCR",
                 )
             ],
@@ -2136,41 +2146,6 @@ class PVPTask(BaseBD2Task):
                 return
             self.sleep(interval)
 
-    def _match(self, frame, spec: TemplateSpec) -> MatchResult:
-        empty = MatchResult(-1.0, (0, 0), (0, 0))
-        if monotonic() < self._match_pause_until:
-            return empty
-
-        try:
-            return task_vision.match_template(
-                frame,
-                spec,
-                self.config,
-                TEMPLATE_DIR,
-                cache=self._templates,
-                min_size=5,
-                loader=lambda _template_dir, spec: self._load_template(spec),
-            )
-        except RuntimeError as exc:
-            if spec.name not in self._missing_template_names:
-                self._missing_template_names.add(spec.name)
-                self.log_warning(str(exc), notify=True)
-            return empty
-        except (cv2.error, MemoryError) as exc:
-            self._match_pause_until = monotonic() + 2.0
-            message = f"图像匹配内存不足，暂停识别2秒：{spec.name}"
-            self.info_set("匹配错误", message)
-            if spec.name not in self._match_error_names:
-                self._match_error_names.add(spec.name)
-                self.log_warning(f"{message}；{exc}", notify=True)
-            return empty
-
-    def _load_template(self, spec: TemplateSpec) -> tuple[np.ndarray, np.ndarray | None]:
-        return task_vision.load_template(TEMPLATE_DIR, spec, cache=self._templates)
-
-    def _passes(self, result: MatchResult, spec: TemplateSpec) -> bool:
-        return task_vision.passes_match(result, spec, self.config)
-
     def _ocr_text(
         self,
         frame,
@@ -2282,13 +2257,6 @@ class PVPTask(BaseBD2Task):
             return True
         return False
 
-    def _click_reference(self, x: int, y: int, after_sleep: float = 0.0):
-        self.operate_click(
-            max(0.0, min(1.0, x / REFERENCE_WIDTH)),
-            max(0.0, min(1.0, y / REFERENCE_HEIGHT)),
-            after_sleep=after_sleep,
-        )
-
     def _click_frame_point(
         self,
         frame: np.ndarray,
@@ -2311,16 +2279,16 @@ class PVPTask(BaseBD2Task):
         return None
 
     @staticmethod
-    def _mf_point(x: int, y: int) -> tuple[int, int]:
+    def _hd720_to_fhd_point(x: int, y: int) -> tuple[int, int]:
         return (
             round(x * REFERENCE_WIDTH / HD720_REFERENCE_WIDTH),
             round(y * REFERENCE_HEIGHT / HD720_REFERENCE_HEIGHT),
         )
 
     @staticmethod
-    def _mf_roi(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
-        left, top = PVPTask._mf_point(x, y)
-        right, bottom = PVPTask._mf_point(x + width, y + height)
+    def _hd720_to_fhd_roi(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
+        left, top = PVPTask._hd720_to_fhd_point(x, y)
+        right, bottom = PVPTask._hd720_to_fhd_point(x + width, y + height)
         return left, top, max(1, right - left), max(1, bottom - top)
 
     def _click_screen_reference(self, x: int, y: int, after_sleep: float = 0.0) -> bool:
@@ -2332,30 +2300,6 @@ class PVPTask(BaseBD2Task):
             )
             is not False
         )
-
-    @staticmethod
-    def _screen_roi_frame(
-        frame: np.ndarray,
-        roi: tuple[int, int, int, int] | None,
-    ) -> tuple[int, int, np.ndarray]:
-        if roi is None:
-            return 0, 0, frame
-        height, width = frame.shape[:2]
-        x, y, w, h = roi
-        scale_x = width / ENTRY_REFERENCE_WIDTH
-        scale_y = height / ENTRY_REFERENCE_HEIGHT
-        left = max(0, round(x * scale_x))
-        top = max(0, round(y * scale_y))
-        right = min(width, round((x + w) * scale_x))
-        bottom = min(height, round((y + h) * scale_y))
-        return left, top, frame[top:bottom, left:right]
-
-    @staticmethod
-    def _crop_screen_reference(frame, roi: tuple[int, int, int, int] | None):
-        if roi is None:
-            return frame
-        _, _, crop = PVPTask._screen_roi_frame(frame, roi)
-        return crop
 
     def _click_client(
         self,
@@ -2383,8 +2327,6 @@ class PVPTask(BaseBD2Task):
     @staticmethod
     def _ocr_pattern_match_count(text: str, patterns: list[str]) -> int:
         return sum(1 for pattern in patterns if PVPTask._matches_any(text, [pattern]))
-
-    _normalize_text = staticmethod(normalize_ocr_text)
 
     @staticmethod
     def _normalize_multiplier_text(text: str) -> str:
@@ -2445,7 +2387,7 @@ QUICK_PACK_TEMPLATE = TemplateSpec(
     scale_ratios=(0.95, 0.975, 1.0, 1.025, 1.05),
     min_pixel_score=0.85,
     minimum_safe_threshold=0.88,
-    # 与 SquareGoddessTask.QUICK_SWITCH_TEMPLATE 同一按钮：梦幻广场内暗色
+    # 与 cartridge_collection.QUICK_SWITCH_TEMPLATE 同一按钮：梦幻广场内暗色
     # 圆底样式在 1600x901 实机帧 zncc 最高 0.838（RPT-20260902-225925），
     # 0.85 门禁确定性误拒；同帧误检 zncc 最高 0.43，0.78 仍有足够余量。
     min_zncc_score=0.78,

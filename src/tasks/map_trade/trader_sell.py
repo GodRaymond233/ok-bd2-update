@@ -68,6 +68,7 @@ from src.tasks.map_trade.vision import normalize_text
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import relative_roi_frame, to_gray
 from src.utils.network_spinner import network_spinner_visible
+from src.utils.ocr_utils import ocr_box_geometry, ocr_box_pixel_center
 from src.utils.task_vision import reference_view
 
 # 等待单个日历条目全部可售卡片 OCR 确认的总时长与轮询间隔。
@@ -136,6 +137,10 @@ class SellFlowMixin:
         self._publish_sale_results()
 
     def run_sell(self) -> SaleResult:
+        """Execute the daily sale flow according to the active price calendar.
+
+        @returns SaleResult indicating overall success and whether nothing was sold.
+        """
         self._reset_sale_results()
         try:
             success = self._run_sell()
@@ -225,6 +230,10 @@ class SellFlowMixin:
         return False
 
     def sell_max_price_items(self) -> bool:
+        """Sell all eligible 120% peak-price items resolved from the active calendar.
+
+        @returns True when all eligible entries succeeded or none were sellable.
+        """
         entries = self._sale_entries_override
         if entries is None:
             self._reset_sale_results()
@@ -331,14 +340,10 @@ class SellFlowMixin:
             if _frame_has_spinner(frame):
                 blank_hits = 0
                 continue
-            title = self._normal(self.vision.ocr_text(
-                frame, f"卡带{shop}出售页标题", relative_roi=SHOP_MODE_TITLE_REGION,
-            ))
-            dialog = self._normal(self.vision.ocr_text(
-                frame, f"卡带{shop}出售弹窗", relative_roi=SALE_DIALOG_REGION,
-            ))
-            if "出售" in title and not any(
-                word in dialog for word in SALE_BLOCKING_DIALOG_KEYWORDS
+            if self._is_clean_sell_page_frame(
+                frame,
+                f"卡带{shop}出售页标题",
+                f"卡带{shop}出售弹窗",
             ):
                 blank_hits += 1
             else:
@@ -438,6 +443,22 @@ class SellFlowMixin:
             self.task.log_warning("最高价出售失败：" + "、".join(entry.item for entry in failed))
         return not failed
 
+    def _is_clean_sell_page_frame(
+        self,
+        frame: np.ndarray,
+        title_label: str,
+        dialog_label: str,
+        *,
+        blocking_keywords: tuple[str, ...] = SALE_BLOCKING_DIALOG_KEYWORDS,
+    ) -> bool:
+        title = self._normal(self.vision.ocr_text(
+            frame, title_label, relative_roi=SHOP_MODE_TITLE_REGION,
+        ))
+        dialog = self._normal(self.vision.ocr_text(
+            frame, dialog_label, relative_roi=SALE_DIALOG_REGION,
+        ))
+        return "出售" in title and not any(word in dialog for word in blocking_keywords)
+
     def _sale_list_ready_to_continue(self, *, allow_blank_grid: bool = False) -> bool:
         from src.tasks import run_history
 
@@ -447,13 +468,7 @@ class SellFlowMixin:
         frame = self.vision.capture()
         if _frame_has_spinner(frame):
             return False
-        title = self._normal(self.vision.ocr_text(
-            frame, "出售继续页面", relative_roi=SHOP_MODE_TITLE_REGION,
-        ))
-        dialog = self._normal(self.vision.ocr_text(
-            frame, "出售继续弹窗", relative_roi=SALE_DIALOG_REGION,
-        ))
-        if "出售" not in title or any(word in dialog for word in SALE_BLOCKING_DIALOG_KEYWORDS):
+        if not self._is_clean_sell_page_frame(frame, "出售继续页面", "出售继续弹窗"):
             return False
         if allow_blank_grid:
             return True
@@ -535,12 +550,13 @@ class SellFlowMixin:
                     )
                     return True
                 if sold_count:
+                    prior_reason = self._last_sale_reason or "未知原因"
                     self._last_sale_reason = (
                         "剩余商品未出售：出售后商品仍可见，120%最高价标志未确认"
                     )
                     self.task.log_warning(
                         f"卖：{entry.item}出售后仍可见商品名但120%标志未确认"
-                        f"（{self._last_sale_reason or '未知原因'}），"
+                        f"（{prior_reason}），"
                         "不能判定当前页已售完。"
                     )
                 elif self._last_sale_unavailable and self._last_sale_page_empty:
@@ -581,6 +597,152 @@ class SellFlowMixin:
                 return True
             previous_owned = owned
 
+    def _open_sale_dialog_for_candidate(
+        self,
+        entry: CalendarEntry,
+        candidate: SaleItemCandidate,
+        frame: np.ndarray,
+    ) -> tuple[bool, SaleItemCandidate, np.ndarray]:
+        self._sale_dialog_rejected = False
+        self._last_sale_dialog_title_texts: tuple[str, ...] = ()
+        for click_number in range(1, SALE_DIALOG_OPEN_MAX_CLICKS + 1):
+            if getattr(candidate.percent_box, "reference_view", False) or click_number > 1:
+                fresh = self.vision.capture()
+                source = getattr(self.task, "capture_method_name", None)
+                if (
+                    fresh.shape != frame.shape
+                    or source != getattr(candidate.percent_box, "capture_source", source)
+                ):
+                    self._last_sale_reason = "未出售：画面尺寸或捕获来源变化，需重新定位"
+                    return False, candidate, frame
+                nearby = [
+                    item for item in self._locate_sale_items(entry, fresh)
+                    if abs(item.center[0] - candidate.center[0]) <= fresh.shape[1] * 0.004
+                    and abs(item.center[1] - candidate.center[1]) <= fresh.shape[0] * 0.004
+                ]
+                if len(nearby) != 1:
+                    if click_number > 1:
+                        # 已对确认候选发起点击，此时复核失败属界面状态异常，而非库存无此商品。
+                        self._last_sale_unavailable = False
+                    if click_number > 1 and self._last_sale_dialog_title_texts:
+                        seen = " / ".join(self._last_sale_dialog_title_texts)
+                        self._last_sale_reason = (
+                            f"未出售：弹窗标题区 OCR 未确认（{seen}），补点前无法复核商品标志"
+                        )
+                    else:
+                        self._last_sale_reason = "未出售：点击前商品或120%标志未稳定确认"
+                    return False, candidate, frame
+                candidate, frame = nearby[0], fresh
+            self.vision.click_client(candidate.center, frame.shape, after_sleep=0.5)
+            if self._wait_sale_dialog_item(entry):
+                return True, candidate, frame
+            if self._sale_dialog_rejected:
+                self._last_sale_reason = "未出售：出售弹窗商品身份未确认"
+                return False, candidate, frame
+            if click_number < SALE_DIALOG_OPEN_MAX_CLICKS:
+                self.task.log_info(
+                    f"卖：{entry.item}第{click_number}次点击后等待"
+                    f"{SALE_DIALOG_TIMEOUT:g}秒仍未确认出售弹窗，补点重试。"
+                )
+        self._last_sale_reason = "未出售：出售弹窗商品标题未确认"
+        self.task.log_warning(f"卖：{entry.item}出售弹窗商品标题未确认。")
+        return False, candidate, frame
+
+    def _reconcile_sale_dialog_stock(
+        self,
+        entry: CalendarEntry,
+        checkpoint: str,
+        record: dict,
+        owned: int,
+        previous_owned: int | None,
+    ) -> tuple[bool, tuple[int, bool] | None]:
+        """Handle pending/reserve/previous_owned checks before choosing a quantity."""
+        from src.tasks import run_history
+
+        if record.get("state") == "pending":
+            evidence = record.get("evidence", {})
+            before = evidence.get("owned")
+            selected = evidence.get("selected")
+            if (
+                isinstance(before, int)
+                and isinstance(selected, int)
+                and selected > 0
+                and owned <= before - selected
+            ):
+                run_history.save_stage(
+                    self.task, checkpoint, "done",
+                    evidence={"result": "前次出售后库存已减少", "owned": owned},
+                )
+                self.task.operate_click(*SALE_CLOSE_POINT, after_sleep=0.5)
+                self._record_sale(entry, selected, recovered=True)
+                if entry.reserve and owned <= entry.reserve:
+                    self._record_not_sold(
+                        entry, f"剩余商品未出售：库存 {owned} 个，已达到保留量 {entry.reserve} 个",
+                    )
+                    return True, (owned, False)
+                if self._ensure_sell_page():
+                    return True, (before, True)
+                self._last_sale_reason = "剩余商品未出售：前次提交已复核，但未确认返回出售页"
+                return True, None
+        if entry.reserve and owned <= entry.reserve:
+            run_history.save_stage(
+                self.task, checkpoint, "done",
+                evidence={"result": "库存已达到保留量", "owned": owned},
+            )
+            self.task.log_info(
+                f"卖：{entry.item}弹窗库存{owned}已无需继续出售"
+                f"（目标保留约{entry.reserve}），关闭弹窗并跳过。"
+            )
+            self.task.operate_click(*SALE_CLOSE_POINT, after_sleep=0.5)
+            self._record_not_sold(
+                entry, f"剩余商品未出售：库存 {owned} 个，已达到保留量 {entry.reserve} 个",
+            )
+            return True, (owned, False)
+        if record.get("state") == "pending":
+            self._last_sale_reason = "前次提交结果未确认：库存变化未确认，未重复出售"
+            self.task.log_warning(
+                f"卖：{entry.item} 前次提交结果未知，库存变化未确认，不再次出售。"
+            )
+            return True, None
+        if previous_owned is not None and owned >= previous_owned:
+            self._last_sale_reason = "剩余商品未出售：上次出售后库存未下降，停止重复出售"
+            self.task.log_warning(
+                f"卖：{entry.item}出售后拥有数量未下降（当前{owned}，上次{previous_owned}），停止以避免重复出售。"
+            )
+            return True, None
+        return False, None
+
+    def _select_and_confirm_sale_quote(
+        self, entry: CalendarEntry, owned: int, available: int,
+    ) -> tuple[int, int] | None:
+        self._status("出售弹窗库存", f"{entry.item}:{owned}")
+        self._status("出售当前组上限", f"{entry.item}:{available}")
+        self.task.log_info(
+            f"卖：{entry.item}出售弹窗记录库存{owned}个，当前组可购买{available}个。"
+        )
+        if not self._choose_sale_quantity(entry, owned, available):
+            self._last_sale_reason = "未出售：安全出售数量无法选择"
+            return None
+        expected_selected = None
+        maximum_selected = (
+            min(available, owned - entry.reserve) if entry.reserve > 0 else available
+        )
+        if entry.reserve <= 0:
+            expected_selected = (
+                1 if bool(self.task.config.get("出售保险", False)) else available
+            )
+        quote = self._wait_selected_sale_quantity(
+            expected_selected, maximum=maximum_selected,
+        )
+        if quote is None:
+            self._last_sale_reason = "未出售：安全出售数量未确认"
+            self.task.log_warning(
+                f"卖：{entry.item}出售数量未确认（期望{expected_selected or '正数'}，"
+                f"安全出售上限{maximum_selected}，当前组上限{available}），停止确认。"
+            )
+            return None
+        return quote
+
     def _sell_one_candidate(
         self,
         entry: CalendarEntry,
@@ -603,48 +765,10 @@ class SellFlowMixin:
         known_toast_id = self._last_sale_toast_id
         if known_toast_id is not None:
             before_toast_id = max(before_toast_id or 0, known_toast_id)
-        dialog_opened = False
-        self._sale_dialog_rejected = False
-        self._last_sale_dialog_title_texts: tuple[str, ...] = ()
-        for click_number in range(1, SALE_DIALOG_OPEN_MAX_CLICKS + 1):
-            if getattr(candidate.percent_box, "reference_view", False) or click_number > 1:
-                fresh = self.vision.capture()
-                source = getattr(self.task, "capture_method_name", None)
-                if (fresh.shape != frame.shape
-                        or source != getattr(candidate.percent_box, "capture_source", source)):
-                    self._last_sale_reason = "未出售：画面尺寸或捕获来源变化，需重新定位"
-                    return None
-                nearby = [item for item in self._locate_sale_items(entry, fresh)
-                          if abs(item.center[0] - candidate.center[0]) <= fresh.shape[1] * 0.004
-                          and abs(item.center[1] - candidate.center[1]) <= fresh.shape[0] * 0.004]
-                if len(nearby) != 1:
-                    if click_number > 1:
-                        # 已对确认候选发起点击，此时复核失败属界面状态异常，而非库存无此商品。
-                        self._last_sale_unavailable = False
-                    if click_number > 1 and self._last_sale_dialog_title_texts:
-                        seen = " / ".join(self._last_sale_dialog_title_texts)
-                        self._last_sale_reason = (
-                            f"未出售：弹窗标题区 OCR 未确认（{seen}），补点前无法复核商品标志"
-                        )
-                    else:
-                        self._last_sale_reason = "未出售：点击前商品或120%标志未稳定确认"
-                    return None
-                candidate, frame = nearby[0], fresh
-            self.vision.click_client(candidate.center, frame.shape, after_sleep=0.5)
-            if self._wait_sale_dialog_item(entry):
-                dialog_opened = True
-                break
-            if self._sale_dialog_rejected:
-                self._last_sale_reason = "未出售：出售弹窗商品身份未确认"
-                return None
-            if click_number < SALE_DIALOG_OPEN_MAX_CLICKS:
-                self.task.log_info(
-                    f"卖：{entry.item}第{click_number}次点击后等待"
-                    f"{SALE_DIALOG_TIMEOUT:g}秒仍未确认出售弹窗，补点重试。"
-                )
+        dialog_opened, candidate, frame = self._open_sale_dialog_for_candidate(
+            entry, candidate, frame,
+        )
         if not dialog_opened:
-            self._last_sale_reason = "未出售：出售弹窗商品标题未确认"
-            self.task.log_warning(f"卖：{entry.item}出售弹窗商品标题未确认。")
             return None
         owned = self._wait_owned_quantity()
         if owned is None:
@@ -656,84 +780,23 @@ class SellFlowMixin:
             self._last_sale_reason = "未出售：出售弹窗可出售数量未识别"
             self.task.log_warning(f"卖：{entry.item}出售弹窗未识别到可购买数量。")
             return None
-        if record.get("state") == "pending":
-            evidence = record.get("evidence", {})
-            before = evidence.get("owned")
-            selected = evidence.get("selected")
-            if (isinstance(before, int) and isinstance(selected, int) and selected > 0
-                    and owned <= before - selected):
-                run_history.save_stage(self.task, checkpoint, "done",
-                                       evidence={"result": "前次出售后库存已减少", "owned": owned})
-                self.task.operate_click(*SALE_CLOSE_POINT, after_sleep=0.5)
-                self._record_sale(entry, selected, recovered=True)
-                if entry.reserve and owned <= entry.reserve:
-                    self._record_not_sold(
-                        entry, f"剩余商品未出售：库存 {owned} 个，已达到保留量 {entry.reserve} 个",
-                    )
-                    return owned, False
-                if self._ensure_sell_page():
-                    return before, True
-                self._last_sale_reason = "剩余商品未出售：前次提交已复核，但未确认返回出售页"
-                return None
-        if entry.reserve and owned <= entry.reserve:
-            run_history.save_stage(self.task, checkpoint, "done",
-                                   evidence={"result": "库存已达到保留量", "owned": owned})
-            self.task.log_info(
-                f"卖：{entry.item}弹窗库存{owned}已无需继续出售"
-                f"（目标保留约{entry.reserve}），关闭弹窗并跳过。"
-            )
-            self.task.operate_click(*SALE_CLOSE_POINT, after_sleep=0.5)
-            self._record_not_sold(
-                entry, f"剩余商品未出售：库存 {owned} 个，已达到保留量 {entry.reserve} 个",
-            )
-            return owned, False
-        if record.get("state") == "pending":
-            self._last_sale_reason = "前次提交结果未确认：库存变化未确认，未重复出售"
-            self.task.log_warning(
-                f"卖：{entry.item} 前次提交结果未知，库存变化未确认，不再次出售。")
-            return None
-        if previous_owned is not None and owned >= previous_owned:
-            self._last_sale_reason = "剩余商品未出售：上次出售后库存未下降，停止重复出售"
-            self.task.log_warning(
-                f"卖：{entry.item}出售后拥有数量未下降（当前{owned}，上次{previous_owned}），停止以避免重复出售。"
-            )
-            return None
-
-        self._status("出售弹窗库存", f"{entry.item}:{owned}")
-        self._status("出售当前组上限", f"{entry.item}:{available}")
-        self.task.log_info(
-            f"卖：{entry.item}出售弹窗记录库存{owned}个，当前组可购买{available}个。"
+        handled, stock_result = self._reconcile_sale_dialog_stock(
+            entry, checkpoint, record, owned, previous_owned,
         )
-        if not self._choose_sale_quantity(entry, owned, available):
-            self._last_sale_reason = "未出售：安全出售数量无法选择"
-            return None
-        expected_selected = None
-        maximum_selected = (
-            min(available, owned - entry.reserve) if entry.reserve > 0 else available
-        )
-        if entry.reserve <= 0:
-            expected_selected = (
-                1
-                if bool(self.task.config.get("出售保险", False))
-                else available
-            )
-        quote = self._wait_selected_sale_quantity(
-            expected_selected, maximum=maximum_selected,
-        )
+        if handled:
+            return stock_result
+        quote = self._select_and_confirm_sale_quote(entry, owned, available)
         if quote is None:
-            self._last_sale_reason = "未出售：安全出售数量未确认"
-            self.task.log_warning(
-                f"卖：{entry.item}出售数量未确认（期望{expected_selected or '正数'}，"
-                f"安全出售上限{maximum_selected}，当前组上限{available}），停止确认。"
-            )
             return None
         selected, payout = quote
         if not self._sale_date_current():
             self._last_sale_reason = "未出售：确认前价表已刷新，请重新执行出售"
             self.task.log_warning(self._last_sale_reason)
             return None
-        run_history.save_stage(self.task, checkpoint, "pending",
-                               evidence={"owned": owned, "selected": selected})
+        run_history.save_stage(
+            self.task, checkpoint, "pending",
+            evidence={"owned": owned, "selected": selected},
+        )
         self.task.operate_click(*SALE_CONFIRM_POINT, after_sleep=0.5)
         self.task.log_info(
             f"卖：{entry.item}已点击出售，本组最大可出售{available}个，等待交易完成。"
@@ -749,8 +812,10 @@ class SellFlowMixin:
         ):
             self._last_sale_reason = f"本组 {selected} 个出售结果未确认，未计入已出售数量"
             return None
-        run_history.save_stage(self.task, checkpoint, "done",
-                               evidence={"result": "交易完成已确认", "selected": selected})
+        run_history.save_stage(
+            self.task, checkpoint, "done",
+            evidence={"result": "交易完成已确认", "selected": selected},
+        )
         self._record_sale(entry, selected)
         self._last_sale_cleared = (
             entry.reserve <= 0
@@ -775,13 +840,12 @@ class SellFlowMixin:
         while True:
             frame = self.vision.capture()
             if require_sell_page:
-                title = self._normal(self.vision.ocr_text(
-                    frame, "出售库存复核页面", relative_roi=SHOP_MODE_TITLE_REGION,
-                ))
-                dialog = self._normal(self.vision.ocr_text(
-                    frame, "出售库存复核弹窗", relative_roi=SALE_DIALOG_REGION,
-                ))
-                if "出售" not in title or "拥有" in dialog or "可购买" in dialog:
+                if not self._is_clean_sell_page_frame(
+                    frame,
+                    "出售库存复核页面",
+                    "出售库存复核弹窗",
+                    blocking_keywords=("拥有", "可购买"),
+                ):
                     if monotonic() >= end_at:
                         return None
                     self.task.sleep(interval)
@@ -1015,127 +1079,77 @@ class SellFlowMixin:
                 return len(digits) == 1 and re.fullmatch(r"120[%％]", digits[0]) is not None
         return False
 
-    def _locate_sale_items(
+    def _normalized_entry_names(self, entry: CalendarEntry) -> tuple[str, ...]:
+        names = (entry.item, *entry.aliases, *ITEM_ALIASES.get(entry.item, ()))
+        return tuple(self._normal(value) for value in names if value)
+
+    def _pair_sale_name_boxes(
+        self,
+        frame: np.ndarray,
+        name_boxes: list,
+        *,
+        gray_frame: np.ndarray | None,
+        searched_roi_results: list[tuple[tuple[int, int, int, int], list[object]]],
+        specific_local_failure: bool,
+        last_reason: str,
+    ) -> tuple[list[SaleItemCandidate], np.ndarray | None, int, int, int, bool, str]:
+        roi_searches = reused_rois = marker_hits = 0
+        ordered_names = sorted(name_boxes, key=lambda box: self._ocr_box_center(box)[1])
+        candidates: list[SaleItemCandidate] = []
+        for name_box in ordered_names:
+            center = self._ocr_box_center(name_box)
+            search_roi = self._sale_marker_search_roi(name_box, frame.shape)
+            if search_roi is None:
+                last_reason = "商品名或局部模板框几何无效"
+                specific_local_failure = True
+                continue
+            if gray_frame is None:
+                gray_frame = to_gray(frame)
+            percent_boxes, is_cached = self._sale_marker_candidates(
+                frame, search_roi, gray_frame, searched_roi_results,
+            )
+            if is_cached:
+                reused_rois += 1
+            else:
+                roi_searches += 1
+                marker_hits += len(percent_boxes)
+            if not percent_boxes:
+                if not specific_local_failure:
+                    last_reason = "商品名左侧局部ROI未命中↑120%模板"
+                continue
+            candidate, failure_reason = self._pair_sale_item(name_box, percent_boxes, center)
+            if candidate is None:
+                last_reason = failure_reason
+                specific_local_failure = True
+                continue
+            candidates.append(candidate)
+        return (
+            candidates,
+            gray_frame,
+            roi_searches,
+            reused_rois,
+            marker_hits,
+            specific_local_failure,
+            last_reason,
+        )
+
+    def _record_missing_sale_items(
         self,
         entry: CalendarEntry,
         frame: np.ndarray,
-    ) -> list[SaleItemCandidate]:
-        """Return sale cards confirmed by OCR names and marker templates.
-
-        OCR is used only to find candidate item names. The left-side ↑120%
-        marker must come from the real rendered template and is paired
-        one-to-one with that name. This avoids treating a corrupted numeric OCR
-        string such as ``4120%`` as a premium marker.
-        """
-
-        names = (entry.item, *entry.aliases, *ITEM_ALIASES.get(entry.item, ()))
-        normalized_names = tuple(self._normal(value) for value in names if value)
-        catalog = self._sale_title_catalog(entry)
-        self._sale_reference_view = None
-        saw_item_name = False
-        saw_ocr_output = False
-        saw_grid_ocr_output = False
-        specific_local_failure = False
-        last_reason = ""
-        gray_frame: np.ndarray | None = None
-        searched_roi_results: list[
-            tuple[tuple[int, int, int, int], list[object]]
-        ] = []
-        roi_searches = 0
-        reused_rois = 0
-        marker_hits = 0
-        self._last_sale_name_seen = False
-        self._last_sale_ocr_output = False
-        self._last_sale_grid_ocr_output = False
-
-        for target_height in SALE_FULL_PAGE_OCR_TARGET_HEIGHTS:
-            name_boxes, has_ambiguous_name, has_ocr_output, has_grid_text = (
-                self._find_sale_name_candidates(
-                    frame, normalized_names, catalog, target_height,
-                )
-            )
-            saw_ocr_output = saw_ocr_output or has_ocr_output
-            saw_grid_ocr_output = saw_grid_ocr_output or has_grid_text
-            if has_ambiguous_name:
-                saw_item_name = True
-                specific_local_failure = True
-                last_reason = "商品名称存在歧义，局部复读未确认"
-
-            if not name_boxes:
-                if not saw_item_name:
-                    last_reason = "全画面OCR未识别到商品名"
-                continue
-            saw_item_name = True
-
-            name_boxes = self._deduplicate_ocr_boxes(name_boxes)
-            if not name_boxes:
-                last_reason = "全画面OCR商品名框几何无效"
-                specific_local_failure = True
-                continue
-
-            ordered_names = sorted(
-                name_boxes,
-                key=lambda box: self._ocr_box_center(box)[1],
-            )
-            candidates: list[SaleItemCandidate] = []
-            for name_box in ordered_names:
-                center = self._ocr_box_center(name_box)
-                search_roi = self._sale_marker_search_roi(name_box, frame.shape)
-                if search_roi is None:
-                    last_reason = "商品名或局部模板框几何无效"
-                    specific_local_failure = True
-                    continue
-
-                if gray_frame is None:
-                    gray_frame = to_gray(frame)
-                percent_boxes, is_cached = self._sale_marker_candidates(
-                    frame, search_roi, gray_frame, searched_roi_results,
-                )
-                if not is_cached:
-                    roi_searches += 1
-                    marker_hits += len(percent_boxes)
-                else:
-                    reused_rois += 1
-
-                if not percent_boxes:
-                    if not specific_local_failure:
-                        last_reason = "商品名左侧局部ROI未命中↑120%模板"
-                    continue
-                candidate, failure_reason = self._pair_sale_item(name_box, percent_boxes, center)
-                if candidate is None:
-                    last_reason = failure_reason
-                    specific_local_failure = True
-                    continue
-                candidates.append(candidate)
-
-            if candidates:
-                self._last_sale_name_seen = True
-                self._last_sale_ocr_output = saw_ocr_output
-                self._last_sale_grid_ocr_output = True
-                self._sale_goods_ready = True
-                self._last_sale_page_empty = False
-                self._last_sale_unavailable = False
-                self._last_sale_reason = ""
-                candidates.sort(
-                    key=lambda candidate: (candidate.center[1], candidate.center[0])
-                )
-                self._status(
-                    "出售120%局部模板",
-                    f"{entry.item}搜索{roi_searches}个ROI，复用{reused_rois}个，"
-                    f"命中{marker_hits}个模板。",
-                )
-                self._status(
-                    "出售商品定位",
-                    f"{entry.item}候选{len(candidates)}组："
-                    + "、".join(str(candidate.center) for candidate in candidates),
-                )
-                self._sale_reference_view = None
-                return candidates
-
+        *,
+        saw_item_name: bool,
+        saw_ocr_output: bool,
+        saw_grid_ocr_output: bool,
+        last_reason: str,
+        searched_roi_results: list[tuple[tuple[int, int, int, int], list[object]]],
+        roi_searches: int,
+        reused_rois: int,
+        marker_hits: int,
+    ) -> None:
         self._status(
             "出售120%局部模板",
-            f"{entry.item}搜索{roi_searches}个ROI，复用{reused_rois}个，"
-            f"命中{marker_hits}个模板。",
+            f"{entry.item}搜索{roi_searches}个ROI，复用{reused_rois}个，命中{marker_hits}个模板。",
         )
         self._last_sale_name_seen = saw_item_name
         self._last_sale_ocr_output = saw_ocr_output
@@ -1159,11 +1173,115 @@ class SellFlowMixin:
             left, top, width, height = searched_roi_results[0][0]
             recorder = getattr(self.vision, "record_rejection", None)
             if callable(recorder):
-                recorder(frame, (left, top, left + width, top + height),
-                         "sale_marker_unconfirmed", reason_detail=self._last_sale_reason,
-                         template=SALE_120_PERCENT_MARKER_TEMPLATE.file_name,
-                         threshold=self.vision.threshold_for(SALE_120_PERCENT_MARKER_TEMPLATE),
-                         reference_height=1080)
+                recorder(
+                    frame, (left, top, left + width, top + height),
+                    "sale_marker_unconfirmed", reason_detail=self._last_sale_reason,
+                    template=SALE_120_PERCENT_MARKER_TEMPLATE.file_name,
+                    threshold=self.vision.threshold_for(SALE_120_PERCENT_MARKER_TEMPLATE),
+                    reference_height=1080,
+                )
+
+    def _locate_sale_items(
+        self,
+        entry: CalendarEntry,
+        frame: np.ndarray,
+    ) -> list[SaleItemCandidate]:
+        """Return sale cards confirmed by OCR names and marker templates.
+
+        OCR is used only to find candidate item names. The left-side ↑120%
+        marker must come from the real rendered template and is paired
+        one-to-one with that name. This avoids treating a corrupted numeric OCR
+        string such as ``4120%`` as a premium marker.
+        """
+
+        normalized_names = self._normalized_entry_names(entry)
+        catalog = self._sale_title_catalog(entry)
+        self._sale_reference_view = None
+        saw_item_name = saw_ocr_output = saw_grid_ocr_output = False
+        specific_local_failure = False
+        last_reason = ""
+        gray_frame: np.ndarray | None = None
+        searched_roi_results: list[tuple[tuple[int, int, int, int], list[object]]] = []
+        roi_searches = reused_rois = marker_hits = 0
+        self._last_sale_name_seen = False
+        self._last_sale_ocr_output = False
+        self._last_sale_grid_ocr_output = False
+
+        for target_height in SALE_FULL_PAGE_OCR_TARGET_HEIGHTS:
+            name_boxes, has_ambiguous_name, has_ocr_output, has_grid_text = (
+                self._find_sale_name_candidates(
+                    frame, normalized_names, catalog, target_height,
+                )
+            )
+            saw_ocr_output = saw_ocr_output or has_ocr_output
+            saw_grid_ocr_output = saw_grid_ocr_output or has_grid_text
+            if has_ambiguous_name:
+                saw_item_name = True
+                specific_local_failure = True
+                last_reason = "商品名称存在歧义，局部复读未确认"
+            if not name_boxes:
+                if not saw_item_name:
+                    last_reason = "全画面OCR未识别到商品名"
+                continue
+            saw_item_name = True
+            name_boxes = self._deduplicate_ocr_boxes(name_boxes)
+            if not name_boxes:
+                last_reason = "全画面OCR商品名框几何无效"
+                specific_local_failure = True
+                continue
+            (
+                candidates,
+                gray_frame,
+                searches,
+                reused,
+                hits,
+                specific_local_failure,
+                last_reason,
+            ) = self._pair_sale_name_boxes(
+                frame,
+                name_boxes,
+                gray_frame=gray_frame,
+                searched_roi_results=searched_roi_results,
+                specific_local_failure=specific_local_failure,
+                last_reason=last_reason,
+            )
+            roi_searches += searches
+            reused_rois += reused
+            marker_hits += hits
+            if candidates:
+                self._last_sale_name_seen = True
+                self._last_sale_ocr_output = saw_ocr_output
+                self._last_sale_grid_ocr_output = True
+                self._sale_goods_ready = True
+                self._last_sale_page_empty = False
+                self._last_sale_unavailable = False
+                self._last_sale_reason = ""
+                candidates.sort(key=lambda candidate: (candidate.center[1], candidate.center[0]))
+                self._status(
+                    "出售120%局部模板",
+                    f"{entry.item}搜索{roi_searches}个ROI，复用{reused_rois}个，"
+                    f"命中{marker_hits}个模板。",
+                )
+                self._status(
+                    "出售商品定位",
+                    f"{entry.item}候选{len(candidates)}组："
+                    + "、".join(str(candidate.center) for candidate in candidates),
+                )
+                self._sale_reference_view = None
+                return candidates
+
+        self._record_missing_sale_items(
+            entry,
+            frame,
+            saw_item_name=saw_item_name,
+            saw_ocr_output=saw_ocr_output,
+            saw_grid_ocr_output=saw_grid_ocr_output,
+            last_reason=last_reason,
+            searched_roi_results=searched_roi_results,
+            roi_searches=roi_searches,
+            reused_rois=reused_rois,
+            marker_hits=marker_hits,
+        )
         return []
 
     def _find_sale_name_candidates(self, frame, normalized_names, catalog, target_height):
@@ -1226,8 +1344,7 @@ class SellFlowMixin:
         when OCR temporarily misses one or more 120% markers.
         """
 
-        names = (entry.item, *entry.aliases, *ITEM_ALIASES.get(entry.item, ()))
-        normalized_names = tuple(self._normal(value) for value in names if value)
+        normalized_names = self._normalized_entry_names(entry)
         catalog = self._sale_title_catalog(entry)
         signature = []
         matching_boxes = []
@@ -1264,6 +1381,71 @@ class SellFlowMixin:
             )
         return tuple(sorted(signature, key=lambda value: value[1:]))
 
+    def _sale_completion_toast_or_payout(
+        self,
+        entry: CalendarEntry,
+        full_text: str,
+        normalized_full: str,
+        *,
+        before_toast_id: int | None,
+        payout: int | None,
+        payout_visible_before: bool,
+    ) -> bool:
+        toast_match = SALE_TOAST_ID_PATTERN.search(normalized_full)
+        if toast_match is not None:
+            toast_id = self._quantity_from_text(toast_match.group(1))
+            if before_toast_id is None or (toast_id is not None and toast_id > before_toast_id):
+                self._last_sale_toast_id = toast_id
+                self._status("出售完成确认", f"{entry.item}:交易提示{toast_id or '-'}")
+                return True
+        if (
+            payout is not None
+            and not payout_visible_before
+            and "出售" in normalized_full
+            and payout in self._sale_credit_amounts(full_text)
+        ):
+            self._status("出售完成确认", f"{entry.item}:金币到账+{payout:,}")
+            return True
+        return False
+
+    def _update_sale_signature_confirmation(
+        self,
+        entry: CalendarEntry,
+        current_signature,
+        before_signature,
+        *,
+        page_evidence: bool,
+        changed_signature,
+        stable_hits: int,
+        empty_signature_hits: int,
+    ) -> tuple[bool, object, int, int]:
+        if (
+            current_signature is None
+            or before_signature is None
+            or current_signature == before_signature
+        ):
+            return False, None, 0, 0
+        if not current_signature:
+            # An entirely blank full-page OCR frame is a recognition failure, not
+            # evidence that inventory disappeared. Only count empty signatures
+            # after a non-empty page read.
+            if not page_evidence:
+                return False, changed_signature, stable_hits, 0
+            empty_signature_hits += 1
+            if empty_signature_hits >= SALE_COMPLETION_STABLE_HITS:
+                self._status("出售完成确认", f"{entry.item}:商品名消失")
+                return True, changed_signature, stable_hits, empty_signature_hits
+            return False, changed_signature, stable_hits, empty_signature_hits
+        if current_signature == changed_signature:
+            stable_hits += 1
+        else:
+            changed_signature = current_signature
+            stable_hits = 1
+        if stable_hits >= SALE_COMPLETION_STABLE_HITS:
+            self._status("出售完成确认", f"{entry.item}:页面重排")
+            return True, changed_signature, stable_hits, 0
+        return False, changed_signature, stable_hits, 0
+
     def _wait_sale_completion(
         self,
         entry: CalendarEntry,
@@ -1294,78 +1476,41 @@ class SellFlowMixin:
         stable_hits = 0
         empty_signature_hits = 0
         last_text = ""
-        page_evidence = False
         while True:
             frame = self.vision.capture()
             dialog_text = self.vision.ocr_text(
-                frame,
-                "出售弹窗完成确认",
-                relative_roi=SALE_DIALOG_REGION,
+                frame, "出售弹窗完成确认", relative_roi=SALE_DIALOG_REGION,
             )
             normalized_dialog = self._normal(dialog_text)
             last_text = dialog_text or last_text
-            page_evidence = False
             if "拥有" not in normalized_dialog and "可购买" not in normalized_dialog:
                 full_text = self.vision.ocr_text(frame, "出售交易完成")
                 normalized_full = self._normal(full_text)
                 page_evidence = any(
                     keyword in normalized_full
-                    for keyword in (
-                        "出售",
-                        *SALE_GRID_READY_KEYWORDS,
-                        "背包",
-                    )
+                    for keyword in ("出售", *SALE_GRID_READY_KEYWORDS, "背包")
                 )
                 last_text = full_text or last_text
-                toast_match = SALE_TOAST_ID_PATTERN.search(normalized_full)
-                if toast_match is not None:
-                    toast_id = self._quantity_from_text(toast_match.group(1))
-                    if before_toast_id is None or (
-                        toast_id is not None and toast_id > before_toast_id
-                    ):
-                        self._last_sale_toast_id = toast_id
-                        self._status(
-                            "出售完成确认",
-                            f"{entry.item}:交易提示{toast_id or '-'}",
-                        )
-                        return True
-                if (payout is not None and not payout_visible_before
-                        and "出售" in normalized_full
-                        and payout in self._sale_credit_amounts(full_text)):
-                    self._status("出售完成确认", f"{entry.item}:金币到账+{payout:,}")
-                    return True
-                current_signature = self._sale_name_signature(entry, frame)
-                if (
-                    current_signature is not None
-                    and before_signature is not None
-                    and current_signature != before_signature
+                if self._sale_completion_toast_or_payout(
+                    entry, full_text, normalized_full,
+                    before_toast_id=before_toast_id,
+                    payout=payout,
+                    payout_visible_before=payout_visible_before,
                 ):
-                    if not current_signature:
-                        # An entirely blank full-page OCR frame is a
-                        # recognition failure, not evidence that inventory
-                        # disappeared.  Only count empty signatures after a
-                        # non-empty page read (or the explicit transaction
-                        # toast handled above).
-                        if page_evidence:
-                            empty_signature_hits += 1
-                            if empty_signature_hits >= SALE_COMPLETION_STABLE_HITS:
-                                self._status("出售完成确认", f"{entry.item}:商品名消失")
-                                return True
-                        else:
-                            empty_signature_hits = 0
-                    else:
-                        empty_signature_hits = 0
-                        if current_signature == changed_signature:
-                            stable_hits += 1
-                        else:
-                            changed_signature = current_signature
-                            stable_hits = 1
-                        if stable_hits >= SALE_COMPLETION_STABLE_HITS:
-                            self._status("出售完成确认", f"{entry.item}:页面重排")
-                            return True
-                else:
-                    changed_signature = None
-                    stable_hits = empty_signature_hits = 0
+                    return True
+                done, changed_signature, stable_hits, empty_signature_hits = (
+                    self._update_sale_signature_confirmation(
+                        entry,
+                        self._sale_name_signature(entry, frame),
+                        before_signature,
+                        page_evidence=page_evidence,
+                        changed_signature=changed_signature,
+                        stable_hits=stable_hits,
+                        empty_signature_hits=empty_signature_hits,
+                    )
+                )
+                if done:
+                    return True
             if monotonic() >= end_at:
                 break
             self.task.sleep(SALE_COMPLETION_INTERVAL)
@@ -1424,27 +1569,8 @@ class SellFlowMixin:
             for amount in re.findall(r"[+＋]\s*([0-9]+(?:[,，.][0-9]{3})*)(?![0-9,，.])", text)
         }
 
-    @staticmethod
-    def _ocr_box_geometry(box) -> tuple[float, float, float, float] | None:
-        x = getattr(box, "x", None)
-        y = getattr(box, "y", None)
-        width = getattr(box, "width", None)
-        height = getattr(box, "height", None)
-        if any(value is None for value in (x, y, width, height)):
-            raw_box = getattr(box, "box", None)
-            if raw_box is not None and len(raw_box) >= 4:
-                x, y, width, height = raw_box[:4]
-        if any(value is None for value in (x, y, width, height)):
-            return None
-        return float(x), float(y), float(width), float(height)
-
-    @classmethod
-    def _ocr_box_center(cls, box) -> tuple[int, int] | None:
-        geometry = cls._ocr_box_geometry(box)
-        if geometry is None:
-            return None
-        x, y, width, height = geometry
-        return round(x + width / 2), round(y + height / 2)
+    _ocr_box_geometry = staticmethod(ocr_box_geometry)
+    _ocr_box_center = staticmethod(ocr_box_pixel_center)
 
     @classmethod
     def _deduplicate_ocr_boxes(cls, boxes: list[object]) -> list[object]:
@@ -1573,44 +1699,44 @@ class SellFlowMixin:
                 return False
             self.task.sleep(SALE_OCR_INTERVAL)
 
-    def _wait_owned_quantity(self, timeout: float = SALE_DIALOG_TIMEOUT) -> int | None:
-        end_at = monotonic() + max(0.0, timeout)
-        while True:
-            text = self.vision.ocr_text(
-                self.vision.capture(),
-                "出售弹窗库存",
-                relative_roi=SALE_DIALOG_REGION,
-            )
-            normalized = self.vision.simplify(text)
-            matched = SALE_OWNED_PATTERN.search(normalized)
-            if matched is not None:
-                quantity = self._quantity_from_text(matched.group(1))
-                if quantity is not None:
-                    return quantity
-            if monotonic() >= end_at:
-                return None
-            self.task.sleep(SALE_OCR_INTERVAL)
-
-    def _wait_available_quantity(
+    def _wait_dialog_quantity(
         self,
+        label: str,
+        pattern: re.Pattern[str],
+        *,
+        positive: bool = False,
         timeout: float = SALE_DIALOG_TIMEOUT,
     ) -> int | None:
         end_at = monotonic() + max(0.0, timeout)
         while True:
             text = self.vision.ocr_text(
                 self.vision.capture(),
-                "出售弹窗可购买数量",
+                label,
                 relative_roi=SALE_DIALOG_REGION,
             )
             normalized = self.vision.simplify(text)
-            matched = SALE_AVAILABLE_PATTERN.search(normalized)
+            matched = pattern.search(normalized)
             if matched is not None:
                 quantity = self._quantity_from_text(matched.group(1))
-                if quantity is not None and quantity > 0:
+                if quantity is not None and (not positive or quantity > 0):
                     return quantity
             if monotonic() >= end_at:
                 return None
             self.task.sleep(SALE_OCR_INTERVAL)
+
+    def _wait_owned_quantity(self, timeout: float = SALE_DIALOG_TIMEOUT) -> int | None:
+        return self._wait_dialog_quantity("出售弹窗库存", SALE_OWNED_PATTERN, timeout=timeout)
+
+    def _wait_available_quantity(
+        self,
+        timeout: float = SALE_DIALOG_TIMEOUT,
+    ) -> int | None:
+        return self._wait_dialog_quantity(
+            "出售弹窗可购买数量",
+            SALE_AVAILABLE_PATTERN,
+            positive=True,
+            timeout=timeout,
+        )
 
     def _wait_selected_sale_quantity(
         self,

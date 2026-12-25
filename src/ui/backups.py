@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 from src.compat.backups import BackupStore, normalized_version
 from src.compat.legacy_electron import inspect_legacy_electron, remove_legacy_electron
 from src.ui.text import tr
+from src.ui.widgets import Hairline as _Hairline
 
 DEFAULT_HINT = "恢复前会自动备份当前配置；仅可恢复当前版本的快照。"
 
@@ -52,17 +53,6 @@ def _format_timestamp(raw: str) -> str:
         return parsed.strftime("%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError):
         return str(raw)[:19]
-
-
-class _Hairline(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(1)
-        theme.changed.connect(self.update)
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), theme.color("separator"))
 
 
 class CleanupWorker(QThread):
@@ -87,6 +77,10 @@ class CleanupWorker(QThread):
 
 
 class BackupDialog(QDialog):
+    """Modal maintenance dialog for creating/restoring backups and cleaning legacy Electron files.
+
+    @param parent Optional parent window.
+    """
     OWNER = "ok-bd2 config backups"
     WIDTH = 596
 
@@ -96,14 +90,35 @@ class BackupDialog(QDialog):
         self.setWindowTitle(tr("配置备份与恢复"))
         self.setFixedWidth(self.WIDTH)
         self.worker = None
-        self.report = None
         self.ready = False
         self.cleanup_ready = False
         self.store = None
         self.working = Path.cwd()
         self.version = normalized_version(str(og.config["version"]))
 
-        # ── Header (follows ok-script kit dialog scale: subtitle + caption) ──
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(12)
+        layout.addWidget(self._build_header())
+        layout.addLayout(self._build_backup_section())
+        layout.addWidget(self._build_cleanup_section())
+        layout.addWidget(_Hairline(self))
+        layout.addWidget(self._build_status_bar())
+        layout.addLayout(self._build_footer())
+
+        theme.install(self)
+        theme.changed.connect(self.update)
+        self.choices.currentIndexChanged.connect(self.update_actions)
+        self.create.clicked.connect(lambda: self.maintain())
+        self.restore.clicked.connect(self.confirm_restore)
+        self.cleanup.clicked.connect(self.confirm_cleanup)
+        self.refresh_button.clicked.connect(self.refresh)
+        self.cancel_button.clicked.connect(self.cancel_work)
+        self.close_button.clicked.connect(self.reject)
+        self.close_button.setFocus()
+        self.refresh()
+
+    def _build_header(self) -> QWidget:
         self.baseline = Pill(tr("迁移前基线已保留"), "success", self)
         self.baseline.hide()
         title_line = QHBoxLayout()
@@ -133,8 +148,9 @@ class BackupDialog(QDialog):
         header.setSpacing(6)
         header.addLayout(title_col, 1)
         header.addWidget(self.refresh_button, 0, Qt.AlignmentFlag.AlignTop)
+        return header_box
 
-        # ── Section 1: Configuration Backups ─────────────────────────────────
+    def _build_backup_section(self) -> QVBoxLayout:
         backup_section = QVBoxLayout()
         backup_section.setContentsMargins(0, 0, 0, 0)
         backup_section.setSpacing(8)
@@ -168,8 +184,9 @@ class BackupDialog(QDialog):
         action_row.addWidget(self.restore)
         b_col.addLayout(action_row)
         backup_section.addWidget(backup_card)
+        return backup_section
 
-        # ── Section 2: Legacy Electron Cleanup (contextual, hidden by default) ─
+    def _build_cleanup_section(self) -> QWidget:
         self.cleanup_card = QWidget(self)
         self.cleanup_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         cleanup_wrap = QVBoxLayout(self.cleanup_card)
@@ -225,8 +242,9 @@ class BackupDialog(QDialog):
         c_col.addLayout(c_foot)
         cleanup_wrap.addWidget(inner_card)
         self.cleanup_card.hide()
+        return self.cleanup_card
 
-        # ── Live Progress / Quiet Status Strip ───────────────────────────────
+    def _build_status_bar(self) -> QWidget:
         status_bar = QWidget(self)
         status_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         s_row = QHBoxLayout(status_bar)
@@ -242,36 +260,16 @@ class BackupDialog(QDialog):
         s_row.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignVCenter)
         s_row.addWidget(self.status, 1, Qt.AlignmentFlag.AlignVCenter)
         s_row.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        return status_bar
 
-        # ── Footer ───────────────────────────────────────────────────────────
+    def _build_footer(self) -> QHBoxLayout:
         self.close_button = Button(tr("关闭"), parent=self)
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
         footer.addStretch(1)
         footer.addWidget(self.close_button)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 16)
-        layout.setSpacing(12)
-        layout.addWidget(header_box)
-        layout.addLayout(backup_section)
-        layout.addWidget(self.cleanup_card)
-        layout.addWidget(_Hairline(self))
-        layout.addWidget(status_bar)
-        layout.addLayout(footer)
-
-        theme.install(self)
-        theme.changed.connect(self.update)
-        self.choices.currentIndexChanged.connect(self.update_actions)
-        self.create.clicked.connect(lambda: self.maintain())
-        self.restore.clicked.connect(self.confirm_restore)
-        self.cleanup.clicked.connect(self.confirm_cleanup)
-        self.refresh_button.clicked.connect(self.refresh)
-        self.cancel_button.clicked.connect(self.cancel_work)
-        self.close_button.clicked.connect(self.reject)
-        self.close_button.setFocus()
-        self.refresh()
+        return footer
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -299,7 +297,6 @@ class BackupDialog(QDialog):
             return
         self.ready = False
         self.cleanup_ready = False
-        self.report = None
         self.cleanup_card.hide()
         status_override: tuple[str, str] | None = None
 
@@ -329,7 +326,6 @@ class BackupDialog(QDialog):
 
         try:
             report = inspect_legacy_electron(self.working)
-            self.report = report
             has_items = bool(report.items)
             blocked = any(item.blocked for item in report.items)
             self.cleanup_card.setVisible(has_items)
@@ -356,7 +352,6 @@ class BackupDialog(QDialog):
                     )
             self.cleanup_ready = has_items and not blocked
         except (OSError, ValueError, RuntimeError) as error:
-            self.report = None
             self.cleanup_card.hide()
             self.cleanup_ready = False
             if status_override is None:

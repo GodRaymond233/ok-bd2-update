@@ -40,6 +40,8 @@ from src.tasks.daily_settlement_vision import (
     STONE_OFF,
     STONE_ORDER,
     STONE_STOCK_ROI,
+    TITLE_ROI,
+    TOP_BAR_ROI,
     SettlementScreen,
     clean_sublabel,
     double_badge_present,
@@ -50,8 +52,12 @@ from src.tasks.daily_settlement_vision import (
 )
 from src.tasks.settlement_costs import footer_costs
 from src.tasks.task_vision_mixin import TaskVisionMixin
+from src.utils.calibration import FHD_1080
 
 SETTLEMENT_NAME = "每日结算"
+FOOTER_CHECK_ROI = (0.70, 0.90, 0.96, 0.99)
+FOOTER_OCR_ROI = (0.72, 0.90, 0.96, 0.99)
+PAGE_POLL_INTERVAL = 0.4
 DIFFICULTY_RETRIES = 5
 RICE_STRATEGY_DOUBLE = "双倍图优先"
 RICE_STRATEGIES = (
@@ -85,29 +91,6 @@ def cave_identity(label):
 class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
     waits_for_login = True
     """Consume rice/torches through the unified 每日结算 page, then claim rewards."""
-
-    status_keys = [
-        "启用",
-        "状态",
-        "每日结算页面",
-        "每日结算米饭",
-        "每日结算火把",
-        "每日结算双倍角标",
-        "每日结算米饭策略",
-        "每日结算米饭次数",
-        "每日结算圣石库存",
-        "每日结算目标圣石",
-        "每日结算圣石难度",
-        "每日结算火把次数",
-        "每日结算一键进行",
-        "每日结算消耗核对",
-        "每日结算返回主页",
-        "每日结算 OCR 阈值",
-        "每日结算错误",
-        "Log",
-        "Warning",
-        "Error",
-    ]
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -197,9 +180,11 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             **{key: value for key, value in self.default_config.items() if key not in ordered_keys},
         }
 
-    # ------------------------------------------------------------------ run
-
     def run(self):
+        """Run the unified 每日结算 workflow and return home on success.
+
+        @returns True when settlement completes or is already done, False otherwise.
+        """
         if not bool(self.config.get("启用", True)):
             self.info_set("状态", "每日结算已禁用。")
             return False
@@ -290,8 +275,6 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             return False
         return self._return_home()
 
-    # -------------------------------------------------------------- reading
-
     def _ocr_threshold(self) -> float:
         return float(self.config.get("每日结算 OCR 阈值", 0.5))
 
@@ -300,39 +283,41 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         boxes = self.ocr(
             frame=frame,
             threshold=self._ocr_threshold(),
-            target_height=1080,
+            target_height=FHD_1080.height,
             log=False,
             name="每日结算",
         )
         view = SettlementScreen(frame, boxes)
         if (
-            view.contains(SETTLEMENT_NAME, (0.07, 0.005, 0.26, 0.065))
+            view.contains(SETTLEMENT_NAME, TITLE_ROI)
             and not view.button
             and not any(
                 text in ("一键进行", "键进行")
-                for text, _, _ in view.labels_in((0.70, 0.90, 0.96, 0.99))
+                for text, _, _ in view.labels_in(FOOTER_CHECK_ROI)
             )
             and not view.modal_page
         ):
+            footer_left, footer_top, footer_right, footer_bottom = FOOTER_OCR_ROI
             footer = self.ocr(
                 frame=frame,
-                x=0.72,
-                y=0.90,
-                to_x=0.96,
-                to_y=0.99,
+                x=footer_left,
+                y=footer_top,
+                to_x=footer_right,
+                to_y=footer_bottom,
                 threshold=self._ocr_threshold(),
                 name="结算页脚",
             )
             view = SettlementScreen(frame, [*boxes, *footer])
         if view.settlement_page:
+            top_left, top_top, top_right, top_bottom = TOP_BAR_ROI
             top = self.ocr(
-                frame=frame, x=.45, y=.018, to_x=.90, to_y=.072,
-                target_height=1080, threshold=self._ocr_threshold(),
+                frame=frame, x=top_left, y=top_top, to_x=top_right, to_y=top_bottom,
+                target_height=FHD_1080.height, threshold=self._ocr_threshold(),
                 name="结算持有物资", log=False,
             )
             boxes = [box for box in view.boxes if not (
-                .45 < (box.x + box.width / 2) / view.width < .90
-                and .018 < (box.y + box.height / 2) / view.height < .072
+                top_left < (box.x + box.width / 2) / view.width < top_right
+                and top_top < (box.y + box.height / 2) / view.height < top_bottom
             )]
             view = SettlementScreen(frame, [*boxes, *top])
         return view
@@ -344,7 +329,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             view = self._read()
             if predicate(view):
                 return view
-            self.sleep(0.4)
+            self.sleep(PAGE_POLL_INTERVAL)
         return None
 
     def _click(self, point, after_sleep: float = 0.6, name=None, *, fresh=False):
@@ -400,6 +385,10 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         sent = self._click_located(view, locate, name="取消付费结算", fresh=True)
         return sent and not self._read().paid
 
+    def _stop_on_paid_prompt(self, view, message):
+        cancelled = self._cancel_paid_prompt(view)
+        return self._stop(message + ("" if cancelled else PAID_MANUAL_HINT))
+
     def _enter_settlement(self):
         if not self.prepare_home("每日结算入口前主页确认"):
             self.info_set("每日结算页面", "未确认主页")
@@ -424,8 +413,6 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         )
         self.info_set("每日结算页面", "是" if view else "否")
         return view
-
-    # ----------------------------------------------------------------- rice
 
     def _top(self, view):
         if view.settlement_page and not (view.row(ROW_HUNT) and view.row(ROW_HUNT)[1] < 0.19):
@@ -707,7 +694,17 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         previous = None
         for attempt in range(4):
             if not view.modal_page:
-                return None, view
+                # 首次未确认在弹窗内，或已退回结算页/出现付费提示，立即停止，绝不读背景数字。
+                if (
+                    attempt == 0
+                    or attempt >= 3
+                    or getattr(view, "settlement_page", False)
+                    or getattr(view, "paid", False)
+                ):
+                    return None, view
+                self.sleep(0.35)
+                view = self._read()
+                continue
             boxes = self.ocr(
                 frame=view.frame,
                 x=left,
@@ -936,27 +933,33 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         self._close_settings(self._read(), False)
         return self._plan_error(f"未能确认 {row} 已解锁的目标与难度")
 
-    # ------------------------------------------------------------- one click
-
     def _counts(self, view):
         return {
             row: (0 if view.row_state(row) in ("done", "locked") else view.row_count(row))
             for row in HUNT_ROWS
         }
 
-    def _counts_match(self, view, expected, costs):
-        observed = self._counts(view)
+    @staticmethod
+    def _rows_equal_allowing_zero_missing(view, observed, expected):
         if observed == expected:
             return True
-        if costs is None or not any(view.row_state(row) != "missing" for row in expected):
+        if not any(view.row_state(row) != "missing" for row in expected):
             return False
         # 新版本重绘列表时可能将 0 次且无剩余免费资源的行移出首屏（missing）；
-        # 仅在页脚费用已读出并吻合预期消耗（外部同步校验）时允许计划为 0 的缺失行视为 0。
+        # 仅在允许缺失行兜底时将计划为 0 的缺失行视为 0。
         return all(
             observed.get(row) == want
             or (want == 0 and observed.get(row) is None and view.row_state(row) == "missing")
             for row, want in expected.items()
         )
+
+    def _counts_match(self, view, expected, costs):
+        observed = self._counts(view)
+        if observed == expected:
+            return True
+        if costs is None:
+            return False
+        return self._rows_equal_allowing_zero_missing(view, observed, expected)
 
     def _finished(self, view):
         states = {row: view.row_state(row) for row in HUNT_ROWS}
@@ -1003,39 +1006,8 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
 
         def submit():
             nonlocal armed
-            for attempt in range(3):
-                read = self._stable_balances(self._read())
-                if not read:
-                    return False
-                view, _ = read
-                view, costs = self._read_costs(view)
-                before = view.balances()
-                if view.paid:
-                    self._cancel_paid_prompt(view)
-                    return False
-                if (
-                    view.settlement_page
-                    and before is not None
-                    and rice_cost <= before[0] and torch_cost <= before[1]
-                    and self._counts_match(view, counts, costs)
-                    and view.button_enabled is True
-                    and all(
-                        not part or clean_sublabel(part) in clean_sublabel(view.row_sublabel(row))
-                        for row, parts in self._rice_labels.items() for part in parts
-                    )
-                    and (costs is None or all(
-                        costs.get(key, 0) == value
-                        for key, value in (("rice", rice_cost), ("torch", torch_cost))
-                    ))
-                    and (not cave or cave_identity(view.row_sublabel(ROW_STONE)) == cave)
-                    and str(run_history.day_start_ts()) == self._scope
-                ):
-                    evidence["before"] = list(before)
-                    evidence["footer"] = costs
-                    break
-                if attempt < 2:
-                    self.sleep(.4)
-            else:
+            view = self._verify_one_click_ready(evidence, counts, rice_cost, torch_cost, cave)
+            if view is None:
                 return False
             if armed is None:
                 current = run_history.read_stage(self, SETTLEMENT_SUBMISSION)
@@ -1072,6 +1044,53 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             return self._stop("提交前成本、免费余额或行身份未通过复核")
         record = self._record("submitted", evidence)
         self.info_set("每日结算一键进行", "已点击")
+        settled = self._wait_one_click_settlement(record, evidence)
+        if settled is None:
+            return False
+        record, view = settled
+        return self._reconcile_settlement(
+            record, view if view is not None and view.settlement_page else self._read()
+        )
+
+    def _verify_one_click_ready(self, evidence, counts, rice_cost, torch_cost, cave):
+        for attempt in range(3):
+            read = self._stable_balances(self._read())
+            if not read:
+                return None
+            view, _ = read
+            view, costs = self._read_costs(view)
+            if view.paid:
+                self._cancel_paid_prompt(view)
+                return None
+            if self._one_click_precheck_ok(view, costs, counts, rice_cost, torch_cost, cave):
+                evidence["before"] = list(view.balances())
+                evidence["footer"] = costs
+                return view
+            if attempt < 2:
+                self.sleep(.4)
+        return None
+
+    def _one_click_precheck_ok(self, view, costs, counts, rice_cost, torch_cost, cave) -> bool:
+        before = view.balances()
+        return bool(
+            view.settlement_page
+            and before is not None
+            and rice_cost <= before[0] and torch_cost <= before[1]
+            and self._counts_match(view, counts, costs)
+            and view.button_enabled is True
+            and all(
+                not part or clean_sublabel(part) in clean_sublabel(view.row_sublabel(row))
+                for row, parts in self._rice_labels.items() for part in parts
+            )
+            and (costs is None or all(
+                costs.get(key, 0) == value
+                for key, value in (("rice", rice_cost), ("torch", torch_cost))
+            ))
+            and (not cave or cave_identity(view.row_sublabel(ROW_STONE)) == cave)
+            and str(run_history.day_start_ts()) == self._scope
+        )
+
+    def _wait_one_click_settlement(self, record, evidence):
         wait = float(self.config.get("每日结算执行等待秒数", 60))
         deadline = monotonic() + wait
         hard_deadline = deadline + wait
@@ -1082,15 +1101,13 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         while monotonic() < deadline:
             view = self._read()
             if view.paid:
-                cancelled = self._cancel_paid_prompt(view)
-                return self._stop(
-                    "出现付费提示，已停止结算" + ("" if cancelled else PAID_MANUAL_HINT),
-                )
+                self._stop_on_paid_prompt(view, "出现付费提示，已停止结算")
+                return None
             if view.reward_dismiss:
                 settled_since, settled_frames = None, 0
                 result = self._dismiss_reward_popup(view, evidence, self._settlement_popups)
                 if result is None:
-                    return False
+                    return None
                 view, rewarded, self._settlement_popups = result
                 record = rewarded or record
                 deadline = min(hard_deadline, monotonic() + wait)
@@ -1100,8 +1117,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
                 deadline = min(hard_deadline, monotonic() + wait)
             elif view.settlement_page and (self._settlement_popups or self._finished(view)):
                 now = monotonic()
-                if settled_since is None:
-                    settled_since = now
+                settled_since = now if settled_since is None else settled_since
                 settled_frames += 1
                 confirm_wait = (
                     min(POST_REWARD_SETTLE_CONFIRM_SECONDS, wait * 0.25)
@@ -1113,9 +1129,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             else:
                 settled_since, settled_frames = None, 0
             self.sleep(0.5)
-        return self._reconcile_settlement(
-            record, view if view is not None and view.settlement_page else self._read()
-        )
+        return record, view
 
     def _dismiss_reward_popup(self, view, evidence, popups):
         if popups >= MAX_REWARD_POPUPS:
@@ -1125,8 +1139,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         self.sleep(REWARD_POPUP_SETTLE_SECONDS)
         view = self._read()
         if view.paid:
-            cancelled = self._cancel_paid_prompt(view)
-            self._stop("奖励期间出现付费提示" + ("" if cancelled else PAID_MANUAL_HINT))
+            self._stop_on_paid_prompt(view, "奖励期间出现付费提示")
             return None
         if not view.reward_dismiss:
             return view, None, popups
@@ -1138,8 +1151,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
         ):
             after = self._read()
             if after.paid:
-                cancelled = self._cancel_paid_prompt(after)
-                self._stop("奖励期间出现付费提示" + ("" if cancelled else PAID_MANUAL_HINT))
+                self._stop_on_paid_prompt(after, "奖励期间出现付费提示")
                 return None
             if after.reward_dismiss:
                 self._stop("奖励关闭点击未发送")
@@ -1161,10 +1173,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             return "retry"
         for _ in range(MAX_REWARD_POPUPS + 1):
             if view.paid:
-                cancelled = self._cancel_paid_prompt(view)
-                return self._stop(
-                    "出现付费提示，已停止结算" + ("" if cancelled else PAID_MANUAL_HINT)
-                )
+                return self._stop_on_paid_prompt(view, "出现付费提示，已停止结算")
             if not view.reward_dismiss:
                 break
             result = self._dismiss_reward_popup(view, data, getattr(self, "_settlement_popups", 0))
@@ -1207,21 +1216,7 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
             unchanged = all(a >= b for a, b in zip(after, before))
             rows = data.get("rows", {})
             counts = self._counts(view)
-            same_rows = bool(rows) and (
-                counts == rows
-                or (
-                    any(view.row_state(row) != "missing" for row in rows)
-                    and all(
-                        counts.get(row) == want
-                        or (
-                            want == 0
-                            and counts.get(row) is None
-                            and view.row_state(row) == "missing"
-                        )
-                        for row, want in rows.items()
-                    )
-                )
-            )
+            same_rows = bool(rows) and self._rows_equal_allowing_zero_missing(view, counts, rows)
             active = ((bool(targets) and all(view.row_state(row) == "active" for row in targets))
                       or (base_only and view.button_enabled is True and same_rows))
             if unchanged and active and (same_rows or all(
@@ -1233,8 +1228,6 @@ class DailySettlementTask(TaskVisionMixin, BaseBD2Task):
                 self._record("not_executed", data)
                 return "retry"
         return self._stop("尚未确认提交结果，稍后会自动复核")
-
-    # ----------------------------------------------------------------- exit
 
     def _return_home(self) -> bool:
         def leave():

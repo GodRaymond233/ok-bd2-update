@@ -28,6 +28,7 @@ from src.tasks.quick_hunt_plan import (
     validate_plan,
 )
 from src.ui.config_store import save_option
+from src.ui.widgets import clear_layout
 
 DIALOG_DEFAULT_SIZE = (900, 780)
 DIALOG_MIN_SIZE = (560, 440)
@@ -64,14 +65,6 @@ def create_button(text, callback, enabled=True):
     return widget
 
 
-def clear_layout(layout):
-    while layout.count():
-        item = layout.takeAt(0)
-        if item.widget():
-            item.widget().hide()
-            item.widget().deleteLater()
-
-
 class QuickHuntPlanDialog(QDialog):
     def __init__(self, config, task=None, parent=None):
         super().__init__(parent)
@@ -100,7 +93,7 @@ class QuickHuntPlanDialog(QDialog):
         self._add_plan_controls(layout)
         self._add_rule_area(layout)
         self._add_preview_controls(layout)
-        self._add_save_controls(layout, load_error)
+        self._add_save_controls(layout)
         self.render()
         if load_error:
             self.error.setText(load_error)
@@ -164,8 +157,8 @@ class QuickHuntPlanDialog(QDialog):
         self.preview_label = create_label("")
         layout.addWidget(self.preview_label)
 
-    def _add_save_controls(self, layout, load_error):
-        self.error = create_label(load_error)
+    def _add_save_controls(self, layout):
+        self.error = create_label("")
         layout.addWidget(self.error)
         footer = QHBoxLayout()
         footer.addWidget(create_label("仅使用免费米饭；预览不操作游戏。"), 1)

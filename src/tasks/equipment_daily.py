@@ -9,13 +9,12 @@ import numpy as np
 
 from src.tasks import run_history
 from src.utils.calibration import FHD_1080
-from src.utils.ocr_utils import normalize_ocr_text
+from src.utils.normalized_ocr_screen import NormalizedOcrScreen
 
 EQUIPMENT_DAILY_NAME = "装备分解与精炼"
 EQUIPMENT_DAILY_OWNER = "EquipmentDailyTask"
 DISMANTLE_STEP = "分解装备一次"
 REFINE_STEP = "精炼装备一次"
-EQUIPMENT_STEPS = (DISMANTLE_STEP, REFINE_STEP)
 EQUIPMENT_MODE_KEY = "装备模式"
 DISMANTLE_MODE = "一键分解"
 ENHANCE_MODE = "一键强化并自动分解"
@@ -66,14 +65,25 @@ REFINE_GRID_ORIGIN = (718 / FHD_1080.width, 144 / FHD_1080.height)
 REFINE_GRID_SIZE = (126 / FHD_1080.width, 126 / FHD_1080.height)
 BADGE_RING_MIN_PIXELS = 60
 BADGE_CENTER_WHITE_MIN_PIXELS = 40
-REFINE_SCORE_BOUNDS = ((0.875, 0.226, 0.935, 0.292), (0.738, 0.719, 0.803, 0.775))
-# Full-frame OCR can read the upper badge's purple left wing as a separate digit.
-REFINE_SCORE_TEXT_BOUNDS = ((0.896, 0.226, 0.912, 0.292), REFINE_SCORE_BOUNDS[1])
 REFINE_MATERIAL_LABEL = r"所需材料([1-9]\d*)?"
 REFINE_MATERIAL_BOUNDS = (0.71, 0.80, 0.789, 0.874)
 # 「精炼」与消耗金币可能被 OCR 读成两个词，也可能连成一个「精炼80」。
 REFINE_BUTTON_BOUNDS = (0.78, 0.90, 0.91, 0.97)
 MAX_REFINABLE_SCORE = 23
+GEAR_SCORE_MIN = 6
+GEAR_SCORE_BADGE_HALF_SIZE = 19
+GEAR_SCORE_OUTLINE_MIN_PIXELS = 22
+GEAR_RETRY_PATCH_SPECS = ((0.018, 0.028, 32), (0.10, 0.18, 96))
+DISMANTLE_GRADE_COLUMN_RANGE = (821, 1704, 126)
+DISMANTLE_GRADE_COLUMN_LEFT_OFFSET = 44
+DISMANTLE_GRADE_COLUMN_RIGHT_OFFSET = 30
+DISMANTLE_GRADE_STRIP_Y_RANGE = (133, 924)
+DISMANTLE_GRADE_CARD_OFFSET = (40, 44)
+DISMANTLE_GRADE_ROW_SNAP = 0.006
+DISMANTLE_CHECK_ROI = (1735, 985, 1805, 1030)
+DISMANTLE_CHECK_MIN_PIXELS = 32
+DISMANTLE_CHECK_MIN_WIDTH = 12
+DISMANTLE_CHECK_MIN_HEIGHT = 7
 # 装备背包筛选按钮与「装备筛选」弹窗内的固定相对坐标（只点「确认」，绝不点「保存」）。
 FILTER_BUTTON_POINT = (0.8915, 0.0930)
 FILTER_ENHANCE_9_POINT = (0.7136, 0.3270)
@@ -84,80 +94,11 @@ def equipment_daily_cycle():
     return str(run_history.day_start_ts())
 
 
-def equipment_step_done(step, cycle):
-    record = run_history.default_store().stage(EQUIPMENT_DAILY_OWNER, step)
-    return record.get("state") == "done" and record.get("scope") == cycle
-
-
-def equipment_daily_done():
-    cycle = equipment_daily_cycle()
-    return all(equipment_step_done(step, cycle) for step in EQUIPMENT_STEPS)
-
-
-def equipment_ready_for_season_pass() -> bool:
-    """Require both confirmed operations, in order, from the same daily attempt."""
-    store = run_history.default_store()
-    dismantle = store.stage(EQUIPMENT_DAILY_OWNER, DISMANTLE_STEP)
-    refine = store.stage(EQUIPMENT_DAILY_OWNER, REFINE_STEP)
-    cycle = equipment_daily_cycle()
-    if any(
-        record.get("state") != "done" or record.get("scope") != cycle
-        for record in (dismantle, refine)
-    ):
-        return False
-    before, after = dismantle["evidence"], refine["evidence"]
-    attempt = before.get("attempt")
-    return bool(
-        attempt
-        and attempt == after.get("attempt")
-        and before.get("inventory")
-        and (after.get("clicked") or after.get("remaining") or after.get("before"))
-        and dismantle.get("time", float("inf")) < refine.get("time", 0)
-    )
-
-
-class RefinementConflict(ValueError):
-    """Incompatible numeric readings on the same refinement page."""
-
-
-def refinement_value(label, readings):
-    values = sorted({value for value in readings if value is not None})
-    if len(values) > 1:
-        raise RefinementConflict(f"{label}读数冲突：{values}")
-    return values[0] if values else None
-
-
 def badge_score_numbers(screen, bounds=(0, 0, 1, 1)):
     return {int(match[0]) for match, _ in screen.matches(r"[0-9]+", bounds)}
 
 
-class EquipmentScreen:
-    def __init__(self, frame, boxes):
-        self.frame = frame
-        height, width = frame.shape[:2]
-        self.labels = [
-            (
-                normalize_ocr_text(box.name),
-                (box.x + box.width / 2) / width,
-                (box.y + box.height / 2) / height,
-            )
-            for box in boxes
-            if box.width > 0 and box.height > 0
-        ]
-
-    def matches(self, pattern, bounds):
-        left, top, right, bottom = bounds
-        found = [
-            (re.fullmatch(pattern, text), (x, y))
-            for text, x, y in self.labels
-            if left < x < right and top < y < bottom
-        ]
-        return [(match, point) for match, point in found if match]
-
-    def find(self, pattern, bounds):
-        matches = self.matches(pattern, bounds)
-        return matches[0] if len(matches) == 1 else (None, None)
-
+class EquipmentScreen(NormalizedOcrScreen):
     def _light_button(self, point):
         height, width = self.frame.shape[:2]
         x, y = point
@@ -442,7 +383,9 @@ class EquipmentScreen:
 
     def scored_gear(self):
         """Read eligible score badges with their gear card positions, lowest score first."""
-        frame = cv2.resize(self.frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+        frame = cv2.resize(
+            self.frame, (FHD_1080.width, FHD_1080.height), interpolation=cv2.INTER_AREA
+        )
         result = []
         for label, x, y in self.labels:
             if not (
@@ -450,14 +393,15 @@ class EquipmentScreen:
                 and GRID_BOUNDS[1] < y < GRID_BOUNDS[3]
                 and label.isascii()
                 and label.isdecimal()
-                and 6 <= int(label) <= MAX_REFINABLE_SCORE
+                and GEAR_SCORE_MIN <= int(label) <= MAX_REFINABLE_SCORE
             ):
                 continue
-            px, py = round(x * 1920), round(y * 1080)
-            badge = frame[py - 19 : py + 19, px - 19 : px + 19].astype(np.int16)
+            px, py = round(x * FHD_1080.width), round(y * FHD_1080.height)
+            half = GEAR_SCORE_BADGE_HALF_SIZE
+            badge = frame[py - half : py + half, px - half : px + half].astype(np.int16)
             blue, green, red = badge.transpose(2, 0, 1)
             outline = (red - blue > 27) & (green - blue > 12) & (green > 119)
-            if np.count_nonzero(outline) >= 22:
+            if np.count_nonzero(outline) >= GEAR_SCORE_OUTLINE_MIN_PIXELS:
                 result.append((int(label), (x - GEAR_BADGE_OFFSET[0], y - GEAR_BADGE_OFFSET[1])))
         return sorted(result)
 
@@ -466,7 +410,7 @@ class EquipmentScreen:
         x, y = point
         height, width = self.frame.shape[:2]
         images = []
-        for dx, dy, size in ((0.018, 0.028, 32), (0.10, 0.18, 96)):
+        for dx, dy, size in GEAR_RETRY_PATCH_SPECS:
             left, top = round(max(x - dx, 0.0) * width), round(max(y - dy, 0.0) * height)
             right, bottom = round(min(x + dx, 1.0) * width), round(min(y + dy, 0.90) * height)
             patch = self.frame[top:bottom, left:right]
@@ -562,15 +506,6 @@ class EquipmentScreen:
         material = self.matches(REFINE_MATERIAL_LABEL, REFINE_MATERIAL_BOUNDS)
         trace, _ = self.find(r"精炼痕迹\d*", (0.08, 0.899, 0.205, 0.966))
         return bool(score and material and trace)
-
-    def refinement_score_badges(self):
-        height, width = self.frame.shape[:2]
-        for left, top, right, bottom in REFINE_SCORE_BOUNDS:
-            badge = self.frame[
-                round(top * height) : round(bottom * height),
-                round(left * width) : round(right * width),
-            ]
-            yield cv2.resize(badge, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
 
     @property
     def filter_overlay(self):
@@ -763,35 +698,50 @@ def _grade_mask(frame, grade):
 
 def dismantle_grade_points(frame, grade_templates, grades=None):
     """Find bright grade badges and order their cards from the bottom right."""
-    scaled = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+    scaled = cv2.resize(frame, (FHD_1080.width, FHD_1080.height), interpolation=cv2.INTER_AREA)
     points = []
+    strip_top, strip_bottom = DISMANTLE_GRADE_STRIP_Y_RANGE
+    offset_x, offset_y = DISMANTLE_GRADE_CARD_OFFSET
     for grade, source in grade_templates.items():
         if grades is not None and grade not in grades:
             continue
         template = _grade_mask(source, grade)
         height, width = template.shape
-        for center in range(821, 1704, 126):
-            left = center - 44
-            rank_strip = _grade_mask(scaled[133:924, left : center + 30], grade)
+        for center in range(*DISMANTLE_GRADE_COLUMN_RANGE):
+            left = center - DISMANTLE_GRADE_COLUMN_LEFT_OFFSET
+            right = center + DISMANTLE_GRADE_COLUMN_RIGHT_OFFSET
+            rank_strip = _grade_mask(scaled[strip_top:strip_bottom, left:right], grade)
             scores = cv2.matchTemplate(rank_strip, template, cv2.TM_CCORR_NORMED)
             while True:
                 _, score, _, (x, y) = cv2.minMaxLoc(scores)
                 if score < _DISMANTLE_GRADE_THRESHOLDS[grade]:
                     break
                 badge_x = left + x + width / 2
-                badge_y = 133 + y + height / 2
-                points.append(((badge_x - 40) / 1920, (badge_y + 44) / 1080))
+                badge_y = strip_top + y + height / 2
+                points.append(
+                    (
+                        (badge_x - offset_x) / FHD_1080.width,
+                        (badge_y + offset_y) / FHD_1080.height,
+                    )
+                )
                 scores[max(0, y - height) : y + height, :] = 0
-    return sorted(points, key=lambda point: (-round(point[1] / 0.006), -point[0]))
+    return sorted(
+        points, key=lambda point: (-round(point[1] / DISMANTLE_GRADE_ROW_SNAP), -point[0])
+    )
 
 
 def dismantle_check_point(frame):
     """Require the green check mark on the selection toolbar."""
-    scaled = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
-    patch = scaled[985:1030, 1735:1805].astype(np.int16)
+    scaled = cv2.resize(frame, (FHD_1080.width, FHD_1080.height), interpolation=cv2.INTER_AREA)
+    left, top, right, bottom = DISMANTLE_CHECK_ROI
+    patch = scaled[top:bottom, left:right].astype(np.int16)
     blue, green, red = patch.transpose(2, 0, 1)
     mark = (green - red > 19) & (green - blue > 19) & (green > 45)
     y, x = np.where(mark)
-    if len(x) < 32 or np.ptp(x) < 12 or np.ptp(y) < 7:
+    if (
+        len(x) < DISMANTLE_CHECK_MIN_PIXELS
+        or np.ptp(x) < DISMANTLE_CHECK_MIN_WIDTH
+        or np.ptp(y) < DISMANTLE_CHECK_MIN_HEIGHT
+    ):
         return None
-    return (1735 + float(x.mean())) / 1920, (985 + float(y.mean())) / 1080
+    return (left + float(x.mean())) / FHD_1080.width, (top + float(y.mean())) / FHD_1080.height

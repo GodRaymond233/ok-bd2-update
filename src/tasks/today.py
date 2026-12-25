@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from src.tasks.collection.cycle import COLLECTION_REFRESH_HOUR
 from src.tasks.pvp_background import BACKGROUND_STAGE, background_summary
 from src.tasks.run_history import (
+    COLLECTION_REFRESH_HOUR,
     activity_record_cycle,
     configuration_scope,
     default_store,
@@ -26,14 +26,16 @@ def _stage_is_today(stage: dict, anchor: float) -> bool:
     prefix = str(anchor)
     if scope == prefix or scope.startswith(f"{prefix}:"):
         return True
-    return float(stage.get("time") or 0) >= anchor
+    raw_time = stage.get("time")
+    return float(0 if raw_time is None else raw_time) >= anchor
 
 
 def _run_state(done: bool, record: dict | None, anchor: float) -> tuple[str, str, float | None]:
     if done:
         finished = record.get("finished") if record and record.get("ok") else None
         return "done", "", finished
-    if record and float(record.get("finished") or 0) >= anchor:
+    raw_finished = record.get("finished") if record else None
+    if record and raw_finished is not None and float(raw_finished) >= anchor:
         if record.get("skipped"):
             return "skipped", str(record.get("status") or ""), record.get("finished")
         if not record.get("ok"):
@@ -69,23 +71,23 @@ def _settlement_substeps(
 ) -> list[dict]:
     config = getattr(task, "config", None) or {}
     stage = store.stage("DailySettlementTask", "每日结算资源提交")
-    stage_today = _stage_is_today(stage, anchor)
-    stage_state = str(stage.get("state") or "") if stage_today else ""
-    evidence = (stage.get("evidence") or {}) if stage_today else {}
-    stage_time = stage.get("time") if stage_today else None
+    is_stage_today = _stage_is_today(stage, anchor)
+    stage_state = str(stage.get("state") or "") if is_stage_today else ""
+    evidence = (stage.get("evidence") or {}) if is_stage_today else {}
+    stage_time = stage.get("time") if is_stage_today else None
     base_state, base_detail, base_finished = _run_state(done, record, anchor)
-    finished = stage_time or base_finished
+    finished = stage_time if stage_time is not None else base_finished
 
     rows = evidence.get("rows") if isinstance(evidence.get("rows"), dict) else {}
     before = evidence.get("before") if isinstance(evidence.get("before"), list) else []
     after = evidence.get("after") if isinstance(evidence.get("after"), list) else []
     phase = str(evidence.get("phase") or "")
-    settled = done or (stage_state == "done" and phase != "not_executed")
+    is_settled = done or (stage_state == "done" and phase != "not_executed")
 
     rice_strategy = str(config.get("每日结算米饭策略", ""))
     if rice_strategy == "不动米饭":
         rice_step = _substep("rice", "米饭消耗", "off", detail="已设为不动米饭")
-    elif settled:
+    elif is_settled:
         parts = [f"{r} {rows[r]}次" for r in _RICE_ROWS if int(rows.get(r) or 0) > 0]
         detail_bits = ["、".join(parts)] if parts else []
         if len(before) >= 1 and len(after) >= 1:
@@ -109,7 +111,7 @@ def _settlement_substeps(
     stone_strategy = str(config.get("每日结算圣石目标", ""))
     if stone_strategy == "不打圣石洞穴":
         torch_step = _substep("torch", "火把消耗", "off", detail="已设为不打圣石洞穴")
-    elif settled:
+    elif is_settled:
         cave = evidence.get("cave")
         cave_text = (
             "·".join(str(x) for x in cave if x)
@@ -140,17 +142,19 @@ def _settlement_substeps(
             detail=base_detail, finished=base_finished, will_run=enabled and not done,
         )
 
-    if settled and phase in ("verified", "verified_soft"):
+    if is_settled and phase in ("verified", "verified_soft"):
         one_click_detail = "已核账"
-    elif settled:
+    elif is_settled:
         one_click_detail = "今日已完成"
     elif stage_state == "pending":
         one_click_detail = "待核对结算记录"
     else:
         one_click_detail = base_detail
-    one_click_state = "done" if settled else ("failed" if stage_state == "pending" else base_state)
+    one_click_state = (
+        "done" if is_settled else ("failed" if stage_state == "pending" else base_state)
+    )
     one_click_time = (
-        finished if settled else (stage_time if stage_state == "pending" else base_finished)
+        finished if is_settled else (stage_time if stage_state == "pending" else base_finished)
     )
     one_click_step = _substep(
         "one_click",
@@ -264,7 +268,7 @@ def _activity_substeps(enabled: bool, done: bool, store, anchor: float) -> list[
 
 def _child_substeps(
     child, task, name: str, enabled: bool, primary_done: bool, primary_record: dict | None,
-    follow, follow_name: str | None, follow_done: bool, follow_last: dict | None,
+    follow_name: str | None, follow_done: bool, follow_last: dict | None,
     store, anchor: float,
 ) -> list[dict]:
     cls_name = child.task_class.__name__
@@ -384,7 +388,7 @@ def batch_items(executor, store=None, now: float | None = None) -> list[dict]:
                 completion = None
         substeps = _child_substeps(
             child, task, name, enabled, primary_done, primary_record,
-            follow, follow_name, follow_done, follow_last, store, anchor,
+            follow_name, follow_done, follow_last, store, anchor,
         )
         if background:
             for step in substeps:
@@ -430,7 +434,13 @@ def refresh_times(now: float | None = None) -> dict:
 
 
 def today_summary(executor, store=None, now: float | None = None) -> dict:
-    """Daily board state, including participation and refresh times."""
+    """Build the daily board state including participation, progress, and refresh times.
+
+    @param executor Task executor exposing ``onetime_tasks`` and ``get_task_by_class``.
+    @param store Optional RunHistoryStore override; defaults to the process store.
+    @param now Optional epoch timestamp override.
+    @returns Summary dictionary with ``batch``, ``items``, ``skipped``, and ``refresh`` keys.
+    """
     batch = find_batch(executor)
     config = getattr(batch, "config", {}) or {}
     skipped = getattr(batch, "skip_reasons", None)

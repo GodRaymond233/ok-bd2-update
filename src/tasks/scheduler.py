@@ -13,19 +13,28 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
 
 from ok import Logger
-from ok.util.file import get_relative_path, read_json_file, write_json_file
+from ok.util.file import get_relative_path, read_json_file
 
-from src.tasks.collection.cycle import COLLECTION_REFRESH_HOUR
 from src.tasks.run_history import (
-    BEIJING_TZ,
+    ACTIVITY_REFRESH_HOUR,
+    COLLECTION_REFRESH_HOUR,
     DAILY_REFRESH_HOUR,
     activity_record_cycle,
     pvp_settlement_end_ts,
     task_day_start_ts,
 )
+from src.tasks.run_history import (
+    BEIJING_TZ as BEIJING_TZ,
+)
+from src.utils.activity_screen import ACTIVITY_DAILY_NAME
+from src.utils.beijing_time import (
+    next_daily_anchor_ts,
+    next_weekly_anchor_ts,
+    to_beijing_datetime,
+)
+from src.utils.json_store import atomic_write_json
 
 logger = Logger.get_logger(__name__)
 
@@ -36,34 +45,8 @@ DEFAULT_FILE = ("configs", "task_schedule.json")
 DEFAULT_FAILURE_INTERVAL_MINUTES = 30.0
 
 
-def _to_beijing(ts: float) -> datetime:
-    return datetime.fromtimestamp(ts, tz=BEIJING_TZ)
-
-
-def next_daily_anchor_ts(
-    now: float | None = None, *, refresh_hour: int = DAILY_REFRESH_HOUR,
-) -> float:
-    """Return the next daily Beijing refresh strictly after ``now``."""
-    moment = _to_beijing(time.time() if now is None else now)
-    anchor = moment.replace(
-        hour=refresh_hour, minute=0, second=0, microsecond=0
-    )
-    if anchor <= moment:
-        anchor += timedelta(days=1)
-    return anchor.timestamp()
-
-
-def next_weekly_anchor_ts(
-    now: float | None = None, *, refresh_hour: int = DAILY_REFRESH_HOUR,
-) -> float:
-    """Return the next Monday Beijing refresh strictly after ``now``."""
-    moment = _to_beijing(time.time() if now is None else now)
-    anchor = moment.replace(hour=refresh_hour, minute=0, second=0, microsecond=0)
-    if anchor <= moment:
-        anchor += timedelta(days=1)
-    while anchor.weekday() != 0:
-        anchor += timedelta(days=1)
-    return anchor.timestamp()
+def _to_beijing(ts: float):
+    return to_beijing_datetime(ts)
 
 
 @dataclass(frozen=True)
@@ -96,7 +79,7 @@ TASK_POLICIES: dict[str, SchedulePolicy] = {
     "镜中之战": SchedulePolicy("daily"),
     "每日跑商": SchedulePolicy("daily"),
     "装备分解与精炼": SchedulePolicy("daily"),
-    "每日活动": SchedulePolicy("daily", refresh_hour=8),
+    ACTIVITY_DAILY_NAME: SchedulePolicy("daily", refresh_hour=ACTIVITY_REFRESH_HOUR),
     "每日及每周奖励": SchedulePolicy("daily"),
     "每周跑图": SchedulePolicy("weekly", refresh_hour=COLLECTION_REFRESH_HOUR),
 }
@@ -136,7 +119,7 @@ class TaskScheduleStore:
 
     def _save(self) -> None:
         try:
-            write_json_file(
+            atomic_write_json(
                 self.path,
                 {"version": STORE_VERSION, "tasks": self._records},
             )
@@ -157,7 +140,13 @@ class TaskScheduleStore:
         return bool(record.get("ok"))
 
     def is_due(self, task_name: str, now: float | None = None, *, scope: str | None = None) -> bool:
-        """No record or an expired next_run means the task is due."""
+        """Check whether a task is eligible to run right now under its schedule.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @param scope Optional configuration scope; mismatched scope marks the task due.
+        @returns True when no record exists or ``next_run`` has elapsed (outside PVP closure).
+        """
         if task_name == "镜中之战" and pvp_settlement_end_ts(now) is not None:
             return False
         record = self._records.get(str(task_name), {})
@@ -169,7 +158,12 @@ class TaskScheduleStore:
         return next_run <= (time.time() if now is None else now)
 
     def backoff_remaining_minutes(self, task_name: str, now: float | None = None) -> float:
-        """Minutes until the task becomes due; 0 when it is due right now."""
+        """Return minutes until the task becomes due; 0 when it is due right now.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @returns Non-negative remaining wait time in minutes.
+        """
         next_run = self.next_run(task_name)
         if next_run is None:
             return 0.0
@@ -178,10 +172,17 @@ class TaskScheduleStore:
 
     def delay_after_record(self, task_name: str, ok: bool, history,
                            now: float | None = None) -> float | None:
-        """Schedule standalone and batch runs from the same completion evidence."""
+        """Schedule standalone and batch runs from the same completion evidence.
+
+        @param task_name Task display name.
+        @param ok Whether the recorded run succeeded.
+        @param history RunHistoryStore instance providing cycle completion and stages.
+        @param now Optional epoch timestamp override.
+        @returns Written next_run timestamp, or None when unscheduled.
+        """
         policy = None
         record = history.last_run(task_name) or {}
-        if task_name == "每日活动" and not ok:
+        if task_name == ACTIVITY_DAILY_NAME and not ok:
             moment = time.time() if now is None else now
             stages = [history.stage("ActivityDailyTask", key)
                       for key in ("活动快速战斗", "活动普通推关")]
@@ -193,7 +194,7 @@ class TaskScheduleStore:
                 last = max(deferred, key=lambda s: s.get("time", 0))
                 retry_at = last.get("evidence", {}).get("retry_at")
                 if retry_at is None:
-                    retry_at = next_daily_anchor_ts(moment, refresh_hour=8)
+                    retry_at = next_daily_anchor_ts(moment, refresh_hour=ACTIVITY_REFRESH_HOUR)
                 return self.delay_after_run(
                     task_name, ok=False, now=moment,
                     policy=SchedulePolicy(
@@ -227,10 +228,14 @@ class TaskScheduleStore:
         *,
         scope: str | None = None,
     ) -> float | None:
-        """按成功周期或失败退避时间推迟任务，并保存下次运行时间。
+        """Postpone a task by its success cycle or failure backoff and persist next_run.
 
-        Returns the written next_run timestamp, or ``None`` when the task has
-        no schedule policy (unregistered tasks stay unscheduled).
+        @param task_name Task display name.
+        @param ok Whether the run succeeded.
+        @param now Optional epoch timestamp override.
+        @param policy Optional explicit SchedulePolicy overriding TASK_POLICIES.
+        @param scope Optional configuration scope saved on successful runs.
+        @returns Written next_run timestamp, or None when no schedule policy applies.
         """
         resolved = policy if policy is not None else policy_for(task_name)
         if resolved is None:
@@ -265,7 +270,12 @@ class TaskScheduleStore:
         return next_run
 
     def mark_due_now(self, task_name: str, now: float | None = None) -> float:
-        """将任务设为当前到期，在下一次调度检查时执行。"""
+        """Mark a task as immediately due for the next scheduler check.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @returns The written next_run epoch timestamp.
+        """
         moment = time.time() if now is None else now
         with self._lock:
             record = self._records.setdefault(str(task_name), {})
@@ -276,16 +286,19 @@ class TaskScheduleStore:
 
 
 _default_store: TaskScheduleStore | None = None
+_default_store_lock = threading.RLock()
 
 
 def default_store() -> TaskScheduleStore:
     global _default_store
-    if _default_store is None:
-        _default_store = TaskScheduleStore()
-    return _default_store
+    with _default_store_lock:
+        if _default_store is None:
+            _default_store = TaskScheduleStore()
+        return _default_store
 
 
 def set_default_store(store: TaskScheduleStore | None) -> None:
     """Override the process-wide store (tests); None restores lazy creation."""
     global _default_store
-    _default_store = store
+    with _default_store_lock:
+        _default_store = store

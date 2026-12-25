@@ -52,7 +52,14 @@ def load_template(
     spec: TemplateSpec,
     cache: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    """Load one gray template plus mask, honoring crop and green/alpha masks."""
+    """Load one gray template plus mask, honoring crop and green/alpha masks.
+
+    @param template_dir Directory Path containing template image files.
+    @param spec ``TemplateSpec`` describing filename, crop, and mask rules.
+    @param cache Optional dict caching loaded ``(gray, mask)`` pairs by ``spec.name``.
+    @returns Tuple ``(gray_template, optional_mask)``.
+    @raises RuntimeError If the template image is missing or unreadable.
+    """
 
     if cache is not None and spec.name in cache:
         return cache[spec.name]
@@ -128,7 +135,20 @@ def match_template(
     loader: Callable[[object, TemplateSpec], tuple[np.ndarray, np.ndarray | None]]
     | None = None,
 ) -> MatchResult:
-    """Match one template against a frame using the shared pipeline."""
+    """Match one template against a frame using the shared pipeline.
+
+    @param frame BGR/gray game screenshot array.
+    @param spec ``TemplateSpec`` defining template path, ROI, scales, and thresholds.
+    @param config Config mapping providing threshold overrides.
+    @param template_dir Directory Path containing template image files.
+    @param cache Optional dict caching loaded templates by ``spec.name``.
+    @param min_size Minimum scaled template side length in pixels.
+    @param skip_scale_errors When True, skip scales that trigger ``cv2.error``.
+    @param template_threshold Optional override for the candidate template threshold.
+    @param roi_reference_size Optional ``(width, height)`` reference for ``spec.roi``.
+    @param loader Optional custom template loader callable.
+    @returns Best ``MatchResult`` (or ``EMPTY_MATCH`` if no valid candidate matched).
+    """
 
     if spec.relative_rois:
         return max(
@@ -200,7 +220,7 @@ def match_template(
             scaled,
             scaled_mask,
             template_threshold=template_threshold,
-            pixel_threshold=(spec.min_pixel_score or 0.0),
+            pixel_threshold=0.0 if spec.min_pixel_score is None else spec.min_pixel_score,
             zncc_threshold=spec.min_zncc_score,
             center_bounds=center_bounds,
         )
@@ -223,17 +243,22 @@ def passes_match(
     *,
     threshold: float | None = None,
 ) -> bool:
-    """Apply template, pixel and structural thresholds to one match."""
+    """Apply template, pixel and structural thresholds to one match.
+
+    @param result ``MatchResult`` returned by ``match_template``.
+    @param spec ``TemplateSpec`` defining minimum pixel/ZNCC gates.
+    @param config Config mapping providing threshold overrides.
+    @param threshold Optional explicit score threshold override.
+    @returns ``True`` if ``result`` satisfies all configured gates.
+    """
 
     if threshold is None:
         threshold = resolve_match_threshold(spec, config)
-    if result.score < threshold:
-        return False
-    if spec.min_pixel_score is not None and result.pixel_score < spec.min_pixel_score:
-        return False
-    if spec.min_zncc_score is not None and result.zncc_score < spec.min_zncc_score:
-        return False
-    return True
+    return not (
+        result.score < threshold
+        or (spec.min_pixel_score is not None and result.pixel_score < spec.min_pixel_score)
+        or (spec.min_zncc_score is not None and result.zncc_score < spec.min_zncc_score)
+    )
 
 
 def brightness_ratio(

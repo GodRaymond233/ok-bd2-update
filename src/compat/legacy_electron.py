@@ -10,7 +10,12 @@ from pathlib import Path
 
 import psutil
 
-from src.compat.backups import installed_base, regular_tree
+from src.compat.backups import (
+    has_link_or_junction_ancestor,
+    installed_base,
+    legacy_electron_owned_paths,
+    regular_tree,
+)
 
 REMOVING = re.compile(r"\.removing-electron-[0-9a-f]{32}")
 
@@ -40,9 +45,9 @@ class CleanupResult:
 
 
 def _assert_no_links(path: Path):
-    for part in (path, *path.parents):
-        if part.is_symlink() or part.is_junction():
-            raise ValueError(f"旧版清理路径中存在链接，已停止操作：{part}")
+    linked = has_link_or_junction_ancestor(path)
+    if linked is not None:
+        raise ValueError(f"旧版清理路径中存在链接，已停止操作：{linked}")
 
 
 def _base(working: Path):
@@ -63,13 +68,18 @@ def _files(path: Path):
 
 
 def inspect_legacy_electron(working: Path) -> LegacyElectronReport:
+    """Scan installed legacy Electron paths and resumable staging directories.
+
+    @param working Installed ``working`` directory path.
+    @returns ``LegacyElectronReport`` listing discovered paths, sizes, and any blocking errors.
+    @raises ValueError If ``working`` contains parent traversal or link ancestors.
+    """
     working = Path(working).absolute()
     base = _base(working)
     report = LegacyElectronReport()
     if base is None:
         return report
-    paths = [base / "shell", base / "shell-data", working / "main_desktop.py",
-             working / "src/desktop"]
+    paths = list(legacy_electron_owned_paths(base, working))
     for parent in (base, working):
         if parent.exists():
             paths.extend(path for path in sorted(parent.iterdir()) if REMOVING.fullmatch(path.name))
@@ -88,6 +98,12 @@ def inspect_legacy_electron(working: Path) -> LegacyElectronReport:
 
 
 def is_legacy_shell_running(base: Path) -> bool:
+    """Check whether any legacy ``ok-bd2-desktop.exe`` process runs from ``base``.
+
+    @param base Installed application base directory containing ``shell``.
+    @returns ``True`` if a matching legacy shell process is active.
+    @raises RuntimeError If process executable paths cannot be verified.
+    """
     for process in psutil.process_iter(["name", "exe"]):
         try:
             if str(process.info["name"]).lower() != "ok-bd2-desktop.exe":
@@ -112,6 +128,15 @@ def _is_lock_error(error: OSError) -> bool:
 
 
 def remove_legacy_electron(working: Path, *, cancel=None, progress=None) -> CleanupResult:
+    """Remove installed legacy Electron artifacts safely via staging renames.
+
+    @param working Installed ``working`` directory path.
+    @param cancel Optional ``threading.Event`` used to stop cleanup between entries.
+    @param progress Optional callback receiving Chinese progress text.
+    @returns ``CleanupResult`` summarizing freed bytes, locked skipped paths, and cancellation.
+    @raises ValueError If any target path is blocked by links or invalid structure.
+    @raises RuntimeError If the legacy Electron shell is still running.
+    """
     working = Path(working).absolute()
     base = _base(working)
     result = CleanupResult()

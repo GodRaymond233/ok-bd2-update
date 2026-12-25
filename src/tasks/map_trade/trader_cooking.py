@@ -28,6 +28,7 @@ from src.tasks.map_trade.trader_constants import COOK_SUBMENU_TEMPLATE, split_it
 from src.tasks.map_trade.vision import normalize_text
 from src.utils.calibration import FHD_1080
 from src.utils.image_utils import to_gray
+from src.utils.ocr_utils import ocr_box_pixel_center
 
 # The supplied 1920x1080 PC recording shows the complete recipe grid on one
 # page.  Every fixed control below is stored as a ratio; recipe and action
@@ -206,6 +207,10 @@ class CookingFlowMixin:
     """Mouse-only Q_sp6 cooking flow proven one state transition at a time."""
 
     def run_cooking(self) -> bool:
+        """Open the Q_sp6 cooking list and batch-cook all selected available recipes.
+
+        @returns True when selected recipes completed/skipped cleanly and exit succeeded.
+        """
         selected = self._selected_cooking_recipes()
         if not selected:
             self.task.log_info("料理：未选择食谱，本次跳过。")
@@ -562,19 +567,27 @@ class CookingFlowMixin:
             return True
         return None
 
+    def _wait_for_detail_matching(
+        self,
+        recipe: str,
+        timeout: float,
+        predicate=None,
+    ) -> CookingDetailSnapshot | None:
+        end_at = monotonic() + max(0.0, timeout)
+        while True:
+            snapshot = self._cooking_detail_snapshot(recipe)
+            if snapshot is not None and (predicate is None or predicate(snapshot)):
+                return snapshot
+            if monotonic() >= end_at:
+                return None
+            self.task.sleep(COOKING_POLL_INTERVAL)
+
     def _wait_for_cooking_detail(
         self,
         recipe: str,
         timeout: float,
     ) -> CookingDetailSnapshot | None:
-        end_at = monotonic() + max(0.0, timeout)
-        while True:
-            snapshot = self._cooking_detail_snapshot(recipe)
-            if snapshot is not None:
-                return snapshot
-            if monotonic() >= end_at:
-                return None
-            self.task.sleep(COOKING_POLL_INTERVAL)
+        return self._wait_for_detail_matching(recipe, timeout)
 
     def _select_max_cooking_quantity(self, recipe: str) -> CookingDetailSnapshot | None:
         for attempt in range(1, COOKING_QUANTITY_ATTEMPTS + 1):
@@ -593,16 +606,13 @@ class CookingFlowMixin:
         recipe: str,
         timeout: float,
     ) -> CookingDetailSnapshot | None:
-        end_at = monotonic() + max(0.0, timeout)
-        while True:
-            snapshot = self._cooking_detail_snapshot(recipe)
-            if snapshot is not None and snapshot.enabled:
-                quantity = self.vision.match(snapshot.frame, COOKING_MAX_QUANTITY_TEMPLATE)
-                if self.vision.passes(quantity, COOKING_MAX_QUANTITY_TEMPLATE):
-                    return snapshot
-            if monotonic() >= end_at:
-                return None
-            self.task.sleep(COOKING_POLL_INTERVAL)
+        def is_max(snapshot: CookingDetailSnapshot) -> bool:
+            if not snapshot.enabled:
+                return False
+            quantity = self.vision.match(snapshot.frame, COOKING_MAX_QUANTITY_TEMPLATE)
+            return self.vision.passes(quantity, COOKING_MAX_QUANTITY_TEMPLATE)
+
+        return self._wait_for_detail_matching(recipe, timeout, is_max)
 
     def _cooking_detail_snapshot(
         self,
@@ -673,11 +683,9 @@ class CookingFlowMixin:
             text = normalize_text(self.vision.simplify(str(getattr(box, "name", ""))))
             if text != wanted:
                 continue
-            attrs = tuple(getattr(box, key, None) for key in ("x", "y", "width", "height"))
-            if any(value is None for value in attrs):
+            center = ocr_box_pixel_center(box)
+            if center is None:
                 continue
-            x, y, width, height = (float(value) for value in attrs)
-            center = (round(x + width / 2), round(y + height / 2))
             self._status(f"料理-{recipe}数量点击中心", f"{choice}: center={center}")
             self.vision.click_client(center, detail.frame.shape, after_sleep=0.0)
             self.task.sleep(COOKING_QUANTITY_CLICK_SETTLE_SECONDS)
@@ -685,15 +693,15 @@ class CookingFlowMixin:
         return False
 
     def _wait_for_cooking_started(self, recipe: str, timeout: float) -> bool:
-        end_at = monotonic() + max(0.0, timeout)
-        while True:
-            detail = self._cooking_detail_snapshot(recipe)
-            if detail is not None and detail.bright_ratio < COOKING_START_ENABLED_BRIGHT_RATIO:
-                self._status("料理状态", f"{recipe} 制作按钮已变灰")
-                return True
-            if monotonic() >= end_at:
-                return False
-            self.task.sleep(COOKING_POLL_INTERVAL)
+        detail = self._wait_for_detail_matching(
+            recipe,
+            timeout,
+            lambda snapshot: snapshot.bright_ratio < COOKING_START_ENABLED_BRIGHT_RATIO,
+        )
+        if detail is not None:
+            self._status("料理状态", f"{recipe} 制作按钮已变灰")
+            return True
+        return False
 
     def _wait_for_cooking_result(self, recipe: str, timeout: float):
         end_at = monotonic() + max(0.0, timeout)

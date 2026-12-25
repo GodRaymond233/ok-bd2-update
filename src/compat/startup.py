@@ -182,11 +182,23 @@ def parse_entry_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     return arguments
 
 
+def _default_config_loader() -> dict:
+    from src.config import config
+
+    return config
+
+
 def start_application(
-    config_loader: Callable[[], dict],
+    config_loader: Callable[[], dict] | None = None,
     configure: Callable[[dict], object] | None = None,
 ) -> None:
-    """Load the framework only after acquiring the cross-version executor lock."""
+    """Load the framework and start the client after acquiring the executor lock.
+
+    @param config_loader Optional callable returning the application config dict.
+    @param configure Optional hook invoked with a mutable copy of the config before startup.
+    @returns None.
+    @raises SystemExit On lock refusal, unrecoverable downgrade, or startup failure.
+    """
     from src.executor_guard import mark_current_process
 
     global active_crash_log
@@ -198,7 +210,7 @@ def start_application(
         faulthandler.enable(file=crash_log, all_threads=True)
         active_crash_log = crash_log
         fault_handler_enabled = True
-        _run_application(arguments, config_loader, configure)
+        _run_application(arguments, config_loader or _default_config_loader, configure)
     finally:
         active_crash_log = None
         if fault_handler_enabled:

@@ -39,23 +39,35 @@ def _clone_evidence_tree(value):
     return value
 
 
+def _normalize_info_value(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _normalize_info_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_info_value(item) for item in value]
+    return str(value)
+
+
 def safe_info(task, redactor):
+    """Snapshot and redact ``task.info`` within a 32 KiB JSON budget.
+
+    @param task Task instance exposing ``info_snapshot()`` or an ``info`` mapping.
+    @param redactor Redactor used to sanitize keys and values.
+    @returns Redacted JSON-safe dictionary describing task info (or omission marker).
+    """
     try:
         snapshot = getattr(task, "info_snapshot", None)
         info = snapshot() if callable(snapshot) else dict(getattr(task, "info", {}) or {})
     except Exception as exc:
         return {"diagnostic_info_omission": type(exc).__name__}
     result = {}
-    for key, value in info.items():
-        key = redactor.redact(key)
-        value = (
-            value
-            if value is None or isinstance(value, (bool, int, float))
-            else redactor.redact(value)
-        )
-        result.update(redact_tree({key: value}, redactor))
+    for raw_key, raw_value in info.items():
+        redacted_pair = redact_tree({str(raw_key): _normalize_info_value(raw_value)}, redactor)
+        added_key = next(iter(redacted_pair))
+        result.update(redacted_pair)
         if len(encode_json(result)) > 32 * 1024:
-            result.pop(key)
+            result.pop(added_key, None)
             result["diagnostic_info_omission"] = "32KiB limit"
             break
     return result

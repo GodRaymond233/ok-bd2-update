@@ -15,11 +15,9 @@ import re
 import cv2
 import numpy as np
 
+from src.utils.normalized_ocr_screen import NormalizedOcrScreen
 from src.utils.ocr_utils import normalize_ocr_text
 from src.utils.top_banner import top_banner_present
-
-REFERENCE_WIDTH = 1920
-REFERENCE_HEIGHT = 1080
 
 # 主页左列第二行第一格：旧版「经营管理」，现在就是「每日结算」。
 SETTLEMENT_ENTRY_REFERENCE_POINT = (165, 260)
@@ -40,7 +38,6 @@ MIN_X = 0.554
 PLUS_TEN_X = 0.75
 PLUS_X = 0.876
 COUNT_X = (0.665, 0.728)
-ACTION_OFFSET_Y = 0.042
 
 STONE_ORDER = ("火", "水", "风", "光", "暗")
 STONE_CAVES = {
@@ -58,8 +55,6 @@ KEEP_DIFFICULTY = "保持游戏当前"
 HIGHEST = "最高已解锁"
 KEEP_STAGE = "保持当前选择"
 STONE_DIFFICULTIES = ("极难", "困难", "中游")
-LOCK_PHRASE = "消灭该难度的首领后即可进行"
-LOCK_KEYWORD = "消灭该难度"
 
 # 圣石设置弹窗右上角五个固定库存槽，依次为火、水、风、光、暗。
 STONE_STOCK_ROI = (0.881, 0.068, 0.95, 0.272)
@@ -69,12 +64,10 @@ STONE_STOCK_Y_TOLERANCE = 0.014
 STONE_STOCK_MIN_PIXEL_VALUE = 110
 STONE_MAX_AMOUNT = 2_000_000
 
-REWARD_KEYWORDS = ("REWARD", "点击画面即可返回", "获得")
 SETTLEMENT_KEYWORD = "一键进行"
 TITLE_KEYWORD = "每日结算"
 
 _AMOUNT_RE = re.compile(r"^([0-9][0-9,]*)$")
-_PAIR_RE = re.compile(r"^([0-9][0-9,]*)/([0-9][0-9,]*)$")
 # 顶部资源栏的「当前/上限」：上限随版本/活动变化（180/60、90/120…），不写死取值，
 # 只排除截断或粘连造成的不可能分母（0/0、180/1、180/1806）。
 _TOP_BAR_PAIR_RE = re.compile(r"([0-9][0-9,.]*)/([0-9][0-9,.]*)")
@@ -105,17 +98,6 @@ def free_resource_pairs(text: str) -> list[tuple[int, int]]:
 def clean_sublabel(text: str) -> str:
     """Compare stage names independently of OCR punctuation and list numbering."""
     return re.sub(r"^\d+", "", "".join(char for char in text if char.isalnum()))
-
-
-def parse_balance_pair(text) -> tuple[int, int] | None:
-    """Read a ``当前/上限`` resource pair such as ``0/180``."""
-    match = _PAIR_RE.fullmatch(normalize_ocr_text(text))
-    if not match:
-        return None
-    return (
-        int(match.group(1).replace(",", "")),
-        int(match.group(2).replace(",", "")),
-    )
 
 
 def parse_count(text) -> int | None:
@@ -253,49 +235,27 @@ def menu_icon_point(frame, title_y):
     return (0.345 + xs.mean() / frame.shape[1], title_y + 0.015 + ys.mean() / frame.shape[0])
 
 
-class SettlementScreen:
+class SettlementScreen(NormalizedOcrScreen):
     """One OCR pass over the settlement page or the stone-cave modal."""
 
     def __init__(self, frame, boxes):
-        self.frame = frame
-        height, width = frame.shape[:2]
-        self.width = width
-        self.height = height
-        self.boxes = list(boxes)
-        self.labels = []
+        super().__init__(
+            frame,
+            boxes,
+            require_nonempty_name=True,
+            require_positive_height=False,
+        )
         buttons = []
         for box in self.boxes:
             name = getattr(box, "name", "") or ""
             if not name.strip() or getattr(box, "width", 0) <= 0:
                 continue
             text = normalize_ocr_text(name)
-            x = (box.x + box.width / 2) / width
-            y = (box.y + box.height / 2) / height
-            self.labels.append((text, x, y))
+            x = (box.x + box.width / 2) / self.width
+            y = (box.y + box.height / 2) / self.height
             if text in ("一键进行", "键进行", "-键进行") and 0.70 < x < 0.96 and 0.90 < y < 0.99:
                 buttons.append(box)
         self.button_box = buttons[0] if len(buttons) == 1 else None
-
-    @property
-    def text(self) -> str:
-        return " ".join(text for text, _, _ in self.labels)
-
-    def labels_in(self, bounds):
-        left, top, right, bottom = bounds
-        return [(text, x, y) for text, x, y in self.labels if left < x < right and top < y < bottom]
-
-    def find(self, pattern, bounds):
-        """Return the unique match inside bounds; ambiguous reads stay unconfirmed."""
-        matches = []
-        for text, x, y in self.labels_in(bounds):
-            match = re.fullmatch(pattern, text)
-            if match:
-                matches.append((match, (x, y)))
-        return matches[0] if len(matches) == 1 else (None, None)
-
-    def contains(self, keyword: str, bounds=None) -> bool:
-        entries = self.labels if bounds is None else self.labels_in(bounds)
-        return any(normalize_ocr_text(keyword) in text for text, _, _ in entries)
 
     @property
     def settlement_page(self) -> bool:
@@ -460,18 +420,19 @@ class SettlementScreen:
         values = self.resource_balances()
         return (values["rice"], values["torch"]) if values is not None else None
 
-    def torch_balance(self):
-        pairs = [
-            current
-            for text, _ in self._top_bar_labels()
-            for current, _ in free_resource_pairs(text)
-        ]
-        return pairs[1] if len(pairs) == 2 else None
+    _MODAL_TITLE_ROI = (0.38, 0.18, 0.62, 0.48)
+    _MODAL_TITLE_SEP = r"[·•・.。,，、:：\-]?"
+
+    def _modal_title_point(self, name: str):
+        # 弹窗标题如「圣石洞穴 设置」中间空格偶发被 OCR 读成间隔点「圣石洞穴·设置」。
+        return self.find(
+            f"{re.escape(name)}{self._MODAL_TITLE_SEP}设置", self._MODAL_TITLE_ROI
+        )[1]
 
     @property
     def modal_name(self):
         for name in HUNT_ROWS:
-            if self.find(name + "设置", (0.38, 0.18, 0.62, 0.48))[1]:
+            if self._modal_title_point(name):
                 return name
         return None
 
@@ -480,7 +441,8 @@ class SettlementScreen:
         return self.modal_name is not None
 
     def modal_tab(self, difficulty):
-        _, title = self.find(str(self.modal_name) + "设置", (0.38, 0.18, 0.62, 0.48))
+        name = self.modal_name
+        title = self._modal_title_point(name) if name else None
         if not title:
             return None, None
         return self.find(difficulty, (0.40, title[1] + 0.02, 0.69, title[1] + 0.10))
@@ -532,24 +494,6 @@ class SettlementScreen:
             "首领" in text or "消灭该难度" in text
             for text, _, _ in self.labels_in((0.45, y - 0.027, 0.70, y + 0.027))
         )
-
-    def modal_resource(self):
-        """Read the unobscured foreground free/reserve pair, including merged OCR boxes."""
-        row = self.modal_name
-        if not row:
-            return None
-        value = "".join(
-            text
-            for text, _, _ in sorted(
-                self.labels_in((0.835, 0.025, 0.94, 0.065)), key=lambda item: item[1]
-            )
-        )
-        m = re.fullmatch(r"(\d+)/(\d+)[|丨]?[+]([\d,]+(?:\.\d+)?[km]?)", value)
-        if not m or int(m[2]) not in _FREE_CAP_RANGE:
-            return None
-        reserve = m[3].replace(",", "")
-        factor = {"k": 1000, "m": 1000000}.get(reserve[-1], 1)
-        return int(m[1]), round(float(reserve.rstrip("km")) * factor)
 
     @property
     def reward_dismiss(self):

@@ -23,7 +23,6 @@ from src.utils.image_utils import (
     candidate_scales,
     independent_match_candidates,
     independent_pixel_valid_matches,
-    pixel_similarity,
     relative_roi_frame,
     resize_mask,
     resize_template,
@@ -33,6 +32,7 @@ from src.utils.image_utils import (
     template_match_response,
     to_gray,
 )
+from src.utils.ocr_utils import ocr_box_geometry, ocr_box_pixel_center
 from src.utils.template_resolution import (
     offline_template_scale,
     offline_template_search_region,
@@ -42,7 +42,6 @@ from src.utils.vision_models import FrameGeometry, MatchCandidateEvidence
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 TEMPLATE_DIR = PROJECT_ROOT / "recognition-assets" / "template-assets"
-EMPTY_MATCH = MatchResult(-1.0, (0, 0), (0, 0))
 COUNT_PATTERN = re.compile(r"(?<!\d)(\d+)\s*[/：:|\-~]\s*(\d+)(?!\d)")
 # Runtime points and ROIs use the FHD client calibration. Template scaling is
 # resolved independently from each asset path by ``template_resolution``.
@@ -162,6 +161,72 @@ class Vision:
         return int(run) if int(run) >= minimum else 0
 
     @classmethod
+    def _measure_black_bar_bounds(
+        cls, gray: np.ndarray, frame_width: int, frame_height: int,
+    ) -> tuple[int, int, int, int, bool]:
+        scene_fraction = float(np.mean(gray > FRAME_DARK_BORDER_MAX_GRAY))
+        if scene_fraction < FRAME_DARK_BORDER_MIN_SCENE_FRACTION:
+            return 0, 0, frame_width, frame_height, False
+        measured = {
+            "top": cls._meaningful_border_run(
+                cls._dark_border_run(gray, from_start=True), frame_height,
+            ),
+            "bottom": cls._meaningful_border_run(
+                cls._dark_border_run(gray, from_start=False), frame_height,
+            ),
+            "left": cls._meaningful_border_run(
+                cls._dark_border_run(gray.T, from_start=True), frame_width,
+            ),
+            "right": cls._meaningful_border_run(
+                cls._dark_border_run(gray.T, from_start=False), frame_width,
+            ),
+        }
+        # Genuine letterboxing pulls the content region back toward 16:9; a dark
+        # scene vignette touching the edge does not.
+        content_left, content_top = 0, 0
+        content_right, content_bottom = frame_width, frame_height
+        has_black_bars = False
+        for side in ("top", "bottom", "left", "right"):
+            run = measured[side]
+            if run <= 0:
+                continue
+            trial = {
+                "top": (content_left, content_top + run, content_right, content_bottom),
+                "bottom": (content_left, content_top, content_right, content_bottom - run),
+                "left": (content_left + run, content_top, content_right, content_bottom),
+                "right": (content_left, content_top, content_right - run, content_bottom),
+            }[side]
+            current_delta = abs(
+                (content_right - content_left) / max(1, content_bottom - content_top)
+                - FRAME_EXPECTED_ASPECT
+            )
+            trial_delta = abs(
+                max(1, trial[2] - trial[0]) / max(1, trial[3] - trial[1]) - FRAME_EXPECTED_ASPECT
+            )
+            if trial_delta <= current_delta:
+                content_left, content_top, content_right, content_bottom = trial
+                has_black_bars = True
+        return content_left, content_top, content_right, content_bottom, has_black_bars
+
+    @staticmethod
+    def _rois_clipped_by_content(
+        required_relative_rois: tuple[tuple[float, float, float, float], ...],
+        frame_width: int,
+        frame_height: int,
+        content_bounds: tuple[int, int, int, int],
+    ) -> bool:
+        content_left, content_top, content_right, content_bottom = content_bounds
+        for roi_left, roi_top, roi_right, roi_bottom in required_relative_rois:
+            if (
+                round(frame_width * max(0.0, min(1.0, roi_left))) < content_left
+                or round(frame_height * max(0.0, min(1.0, roi_top))) < content_top
+                or round(frame_width * max(0.0, min(1.0, roi_right))) > content_right
+                or round(frame_height * max(0.0, min(1.0, roi_bottom))) > content_bottom
+            ):
+                return True
+        return False
+
+    @classmethod
     def evaluate_frame_geometry(
         cls,
         frame: np.ndarray,
@@ -169,7 +234,14 @@ class Vision:
         minimum_size: tuple[int, int] = (FRAME_MINIMUM_WIDTH, FRAME_MINIMUM_HEIGHT),
         required_relative_rois: tuple[tuple[float, float, float, float], ...] = (),
     ) -> FrameGeometry:
-        """Assess aspect, effective content bounds, scale and unsafe frame geometry."""
+        """Assess aspect, effective content bounds, scale and unsafe frame geometry.
+
+        @param frame BGR or grayscale image array.
+        @param minimum_size Minimum accepted ``(width, height)`` for effective content.
+        @param required_relative_rois Normalized ROIs that must remain inside content bounds.
+        @returns FrameGeometry describing content bounds, scales, and rejection reasons.
+        @raises ValueError If ``frame`` has unsupported shape or non-positive dimensions.
+        """
 
         if not isinstance(frame, np.ndarray) or frame.ndim not in {2, 3}:
             raise ValueError(f"Unsupported frame shape: {getattr(frame, 'shape', None)}")
@@ -178,70 +250,11 @@ class Vision:
         if frame_width <= 0 or frame_height <= 0:
             raise ValueError("Frame dimensions must be positive")
 
-        scene_fraction = float(
-            np.mean(gray > FRAME_DARK_BORDER_MAX_GRAY)
+        content_left, content_top, content_right, content_bottom, has_black_bars = (
+            cls._measure_black_bar_bounds(gray, frame_width, frame_height)
         )
-        detect_borders = scene_fraction >= FRAME_DARK_BORDER_MIN_SCENE_FRACTION
-        measured = {"top": 0, "bottom": 0, "left": 0, "right": 0}
-        if detect_borders:
-            measured["top"] = cls._meaningful_border_run(
-                cls._dark_border_run(gray, from_start=True),
-                frame_height,
-            )
-            measured["bottom"] = cls._meaningful_border_run(
-                cls._dark_border_run(gray, from_start=False),
-                frame_height,
-            )
-            measured["left"] = cls._meaningful_border_run(
-                cls._dark_border_run(gray.T, from_start=True),
-                frame_width,
-            )
-            measured["right"] = cls._meaningful_border_run(
-                cls._dark_border_run(gray.T, from_start=False),
-                frame_width,
-            )
-        # Genuine letterboxing pulls the content region back toward 16:9.
-        # A dark scene vignette (pure-black scenery touching the frame edge)
-        # does not, so cutting it would corrupt every content-relative ROI.
-        # Each measured run is therefore only accepted as a black bar when
-        # cutting it moves the content aspect ratio closer to the target.
-        content_left, content_top = 0, 0
-        content_right, content_bottom = frame_width, frame_height
-        top = bottom = left = right = 0
-        for side in ("top", "bottom", "left", "right"):
-            run = measured[side]
-            if run <= 0:
-                continue
-            if side == "top":
-                trial = (content_left, content_top + run, content_right, content_bottom)
-            elif side == "bottom":
-                trial = (content_left, content_top, content_right, content_bottom - run)
-            elif side == "left":
-                trial = (content_left + run, content_top, content_right, content_bottom)
-            else:
-                trial = (content_left, content_top, content_right - run, content_bottom)
-            trial_width = max(1, trial[2] - trial[0])
-            trial_height = max(1, trial[3] - trial[1])
-            current_delta = abs(
-                (content_right - content_left) / max(1, content_bottom - content_top)
-                - FRAME_EXPECTED_ASPECT
-            )
-            trial_delta = abs(
-                trial_width / trial_height - FRAME_EXPECTED_ASPECT
-            )
-            if trial_delta <= current_delta:
-                content_left, content_top, content_right, content_bottom = trial
-                if side == "top":
-                    top = run
-                elif side == "bottom":
-                    bottom = run
-                elif side == "left":
-                    left = run
-                else:
-                    right = run
         content_width = max(1, content_right - content_left)
         content_height = max(1, content_bottom - content_top)
-
         aspect_ratio = frame_width / frame_height
         effective_aspect_ratio = content_width / content_height
         minimum_width, minimum_height = minimum_size
@@ -253,7 +266,6 @@ class Vision:
             )
         if abs(aspect_ratio - FRAME_EXPECTED_ASPECT) > FRAME_ASPECT_TOLERANCE:
             reasons.append(f"画面比例不是16:9：{aspect_ratio:.4f}")
-        has_black_bars = any((top, bottom, left, right))
         if has_black_bars:
             reasons.append(
                 "检测到黑边："
@@ -261,20 +273,13 @@ class Vision:
             )
         if abs(effective_aspect_ratio - FRAME_EXPECTED_ASPECT) > FRAME_ASPECT_TOLERANCE:
             reasons.append(f"有效内容比例异常：{effective_aspect_ratio:.4f}")
-        for roi in required_relative_rois:
-            roi_left, roi_top, roi_right, roi_bottom = roi
-            required_left = round(frame_width * max(0.0, min(1.0, roi_left)))
-            required_top = round(frame_height * max(0.0, min(1.0, roi_top)))
-            required_right = round(frame_width * max(0.0, min(1.0, roi_right)))
-            required_bottom = round(frame_height * max(0.0, min(1.0, roi_bottom)))
-            if (
-                required_left < content_left
-                or required_top < content_top
-                or required_right > content_right
-                or required_bottom > content_bottom
-            ):
-                reasons.append("目标槽位超出有效内容区域，画面疑似裁切")
-                break
+        if cls._rois_clipped_by_content(
+            required_relative_rois,
+            frame_width,
+            frame_height,
+            (content_left, content_top, content_right, content_bottom),
+        ):
+            reasons.append("目标槽位超出有效内容区域，画面疑似裁切")
 
         return FrameGeometry(
             frame_width=frame_width,
@@ -352,6 +357,10 @@ class Vision:
         return left, top, max(1, roi_width), max(1, roi_height)
 
     def capture(self):
+        """Capture a fresh frame from the underlying task and advance the sequence counter.
+
+        @returns Captured image frame array.
+        """
         frame = self.task.capture_frame()
         self._capture_sequence = getattr(self, "_capture_sequence", 0) + 1
         self._captured_frame_id = id(frame)
@@ -393,17 +402,18 @@ class Vision:
             value = max(value, spec.minimum_safe_threshold)
         return value
 
-    def click_reference(self, x: float, y: float, after_sleep: float = 0.0) -> None:
-        self.task.operate_click(
-            max(0.0, min(1.0, x / MAP_TRADE_REFERENCE.width)),
-            max(0.0, min(1.0, y / MAP_TRADE_REFERENCE.height)),
-            after_sleep=after_sleep,
-        )
-
     def click_client(
         self, point: tuple[int, int], frame_shape: tuple[int, ...], after_sleep: float = 0.0,
         *, down_time: float | None = None,
     ) -> None:
+        """Click a client-pixel coordinate by converting it to clamped relative ratios.
+
+        @param point Target ``(x, y)`` coordinate in pixels.
+        @param frame_shape Shape tuple of the frame where ``point`` was measured.
+        @param after_sleep Seconds to sleep after clicking.
+        @param down_time Optional mouse-down duration override.
+        @returns None.
+        """
         height, width = frame_shape[:2]
         options = {} if down_time is None else {"down_time": down_time}
         self.task.operate_click(
@@ -412,22 +422,6 @@ class Vision:
             after_sleep=after_sleep,
             require_fresh_target=True,
             **options,
-        )
-
-    def drag_reference(
-        self,
-        start: tuple[int, int],
-        end: tuple[int, int],
-        duration: float = 0.7,
-        after_sleep: float = 0.0,
-    ) -> None:
-        frame = self.capture()
-        height, width = frame.shape[:2]
-        self.task.drag_client(
-            self.reference_point(*start, width, height),
-            self.reference_point(*end, width, height),
-            duration=duration,
-            after_sleep=after_sleep,
         )
 
     def _load(self, spec: TemplateSpec) -> tuple[np.ndarray, np.ndarray | None]:
@@ -465,7 +459,6 @@ class Vision:
         )
         return float(np.mean(highlighted))
 
-    _pixel_similarity = staticmethod(pixel_similarity)
     _resize_template = staticmethod(resize_template)
     _resize_mask = staticmethod(resize_mask)
 
@@ -609,6 +602,91 @@ class Vision:
             coordinate_top + round(coordinate_height * center_bottom) - top,
         )
 
+    def _sample_evidence_variant(
+        self,
+        search: np.ndarray,
+        template: np.ndarray,
+        mask: np.ndarray | None,
+        *,
+        left: int,
+        top: int,
+        scale: float,
+        interpolation: int,
+        interpolation_name: str,
+        minimum_score: float,
+        center_bounds: tuple[int, int, int, int] | None,
+        peak_radius: int,
+        limit: int,
+    ) -> list[MatchCandidateEvidence]:
+        scaled = resize_template_with_interpolation(template, scale, interpolation)
+        scaled_mask = resize_mask(mask, scale)
+        scaled_height, scaled_width = scaled.shape[:2]
+        if (
+            scaled_height < 4
+            or scaled_width < 4
+            or scaled_height > search.shape[0]
+            or scaled_width > search.shape[1]
+        ):
+            return []
+        try:
+            response = template_match_response(search, scaled, scaled_mask)
+        except cv2.error:
+            return []
+        raw_candidates = independent_match_candidates(
+            response,
+            search,
+            scaled,
+            scaled_mask,
+            template_threshold=max(-1.0, min(1.0, float(minimum_score))),
+            center_bounds=center_bounds,
+            suppression_radius=peak_radius,
+            max_matches=limit,
+        )
+        return [
+            MatchCandidateEvidence(
+                result=MatchResult(
+                    score=candidate.score,
+                    position=(left + candidate.location[0], top + candidate.location[1]),
+                    size=(scaled_width, scaled_height),
+                    pixel_score=candidate.pixel_score,
+                    zncc_score=candidate.zncc_score,
+                    gradient_zncc_score=candidate.gradient_zncc_score,
+                    edge_score=candidate.edge_score,
+                    scale=float(scale),
+                ),
+                scale=float(scale),
+                interpolation=interpolation_name,
+            )
+            for candidate in raw_candidates
+        ]
+
+    def _merge_evidence_candidates(
+        self,
+        candidates: list[MatchCandidateEvidence],
+        *,
+        peak_radius: int,
+        limit: int,
+        preserve_variants: bool,
+    ) -> tuple[MatchCandidateEvidence, ...]:
+        independent: list[MatchCandidateEvidence] = []
+        radius_sq = peak_radius**2
+        for candidate in sorted(
+            candidates,
+            key=lambda value: self._candidate_rank(value.result),
+            reverse=True,
+        ):
+            if not preserve_variants and any(
+                (candidate.result.center[0] - kept.result.center[0]) ** 2
+                + (candidate.result.center[1] - kept.result.center[1]) ** 2
+                <= radius_sq
+                for kept in independent
+            ):
+                continue
+            independent.append(candidate)
+            if not preserve_variants and len(independent) >= limit:
+                break
+        return tuple(independent)
+
     def match_evidence_all(
         self,
         frame: np.ndarray,
@@ -627,14 +705,24 @@ class Vision:
 
         With preserve_variants, max_results limits each scale/interpolation;
         the caller validates identity before merging nearby candidates.
+
+        @param frame Captured image frame.
+        @param spec Template specification to match.
+        @param minimum_score Lower bound on raw template correlation score.
+        @param peak_radius Non-maximum suppression radius in pixels.
+        @param max_results Maximum candidates kept overall (or per variant).
+        @param search_roi Optional pixel ``(x, y, width, height)`` search crop.
+        @param gray_frame Optional precomputed grayscale copy of ``frame``.
+        @param geometry Optional pre-evaluated FrameGeometry.
+        @param purpose Label used for diagnostic status reporting.
+        @param preserve_variants Keep per-scale/interpolation candidates unmerged.
+        @returns Retained MatchCandidateEvidence records ranked by composite score.
         """
 
         if geometry is None:
             required = (spec.relative_roi,) if spec.relative_roi is not None else ()
             geometry = self.assess_frame(
-                frame,
-                required_relative_rois=required,
-                purpose=purpose,
+                frame, required_relative_rois=required, purpose=purpose,
             )
         if not geometry.accepted:
             self._last_candidate_evidence[spec.name] = ()
@@ -642,11 +730,7 @@ class Vision:
 
         template, mask = self._load(spec)
         left, top, search, frame_width, frame_height = self._matching_region(
-            frame,
-            spec,
-            search_roi=search_roi,
-            gray_frame=gray_frame,
-            geometry=geometry,
+            frame, spec, search_roi=search_roi, gray_frame=gray_frame, geometry=geometry,
         )
         if search.size == 0:
             self._last_candidate_evidence[spec.name] = ()
@@ -670,66 +754,28 @@ class Vision:
         candidates: list[MatchCandidateEvidence] = []
         for scale in self._candidate_scales(base_scale, spec.scale_ratios):
             for interpolation, interpolation_name in self._interpolation_modes(scale):
-                scaled = resize_template_with_interpolation(template, scale, interpolation)
-                scaled_mask = resize_mask(mask, scale)
-                scaled_height, scaled_width = scaled.shape[:2]
-                if (
-                    scaled_height < 4
-                    or scaled_width < 4
-                    or scaled_height > search.shape[0]
-                    or scaled_width > search.shape[1]
-                ):
-                    continue
-                try:
-                    response = template_match_response(search, scaled, scaled_mask)
-                except cv2.error:
-                    continue
-                raw_candidates = independent_match_candidates(
-                    response,
-                    search,
-                    scaled,
-                    scaled_mask,
-                    template_threshold=max(-1.0, min(1.0, float(minimum_score))),
-                    center_bounds=center_bounds,
-                    suppression_radius=peak_radius,
-                    max_matches=limit,
+                candidates.extend(
+                    self._sample_evidence_variant(
+                        search,
+                        template,
+                        mask,
+                        left=left,
+                        top=top,
+                        scale=scale,
+                        interpolation=interpolation,
+                        interpolation_name=interpolation_name,
+                        minimum_score=minimum_score,
+                        center_bounds=center_bounds,
+                        peak_radius=peak_radius,
+                        limit=limit,
+                    )
                 )
-                for candidate in raw_candidates:
-                    result = MatchResult(
-                        score=candidate.score,
-                        position=(left + candidate.location[0], top + candidate.location[1]),
-                        size=(scaled_width, scaled_height),
-                        pixel_score=candidate.pixel_score,
-                        zncc_score=candidate.zncc_score,
-                        gradient_zncc_score=candidate.gradient_zncc_score,
-                        edge_score=candidate.edge_score,
-                        scale=float(scale),
-                    )
-                    candidates.append(
-                        MatchCandidateEvidence(
-                            result=result,
-                            scale=float(scale),
-                            interpolation=interpolation_name,
-                        )
-                    )
-
-        independent: list[MatchCandidateEvidence] = []
-        for candidate in sorted(
+        retained = self._merge_evidence_candidates(
             candidates,
-            key=lambda value: self._candidate_rank(value.result),
-            reverse=True,
-        ):
-            if not preserve_variants and any(
-                (candidate.result.center[0] - kept.result.center[0]) ** 2
-                + (candidate.result.center[1] - kept.result.center[1]) ** 2
-                <= peak_radius**2
-                for kept in independent
-            ):
-                continue
-            independent.append(candidate)
-            if not preserve_variants and len(independent) >= limit:
-                break
-        retained = tuple(independent)
+            peak_radius=peak_radius,
+            limit=limit,
+            preserve_variants=preserve_variants,
+        )
         self._last_candidate_evidence[spec.name] = retained
         summary = (
             "; ".join(
@@ -797,6 +843,12 @@ class Vision:
         )
 
     def match(self, frame: np.ndarray, spec: TemplateSpec) -> MatchResult:
+        """Run single-best template matching for ``spec`` against ``frame``.
+
+        @param frame Captured image frame.
+        @param spec Template specification to locate.
+        @returns Best MatchResult found (scores and client-space bounds).
+        """
         return task_vision.match_template(
             frame,
             spec,
@@ -826,6 +878,15 @@ class Vision:
         higher-level recognizer. Template scaling still uses the full frame,
         while returned positions remain full-frame coordinates. ``gray_frame``
         lets one polling pass reuse a single full-frame conversion across ROIs.
+
+        @param frame Captured image frame.
+        @param spec Template specification to match.
+        @param minimum_score Lower bound on template score.
+        @param peak_radius Non-maximum suppression radius in pixels.
+        @param max_results Maximum independent matches returned.
+        @param search_roi Optional pixel ``(x, y, width, height)`` search crop.
+        @param gray_frame Optional precomputed grayscale copy of ``frame``.
+        @returns Tuple of independent MatchResult entries sorted by score.
         """
 
         template, mask = self._load(spec)
@@ -897,6 +958,12 @@ class Vision:
         return tuple(independent)
 
     def passes(self, result: MatchResult, spec: TemplateSpec) -> bool:
+        """Evaluate whether a match result satisfies all acceptance gates of ``spec``.
+
+        @param result Candidate MatchResult returned by ``match`` or ``match_all``.
+        @param spec Template specification providing thresholds.
+        @returns True when ``result`` passes score, pixel, and ZNCC gates.
+        """
         return task_vision.passes_match(
             result,
             spec,
@@ -1060,56 +1127,6 @@ class Vision:
         region_mean = float(np.mean(sample_gray[active]))
         return region_mean / template_mean if template_mean > 0 else 0.0
 
-    def find_all(
-        self,
-        frame: np.ndarray,
-        spec: TemplateSpec,
-        threshold: float | None = None,
-        max_results: int = 30,
-    ) -> list[MatchResult]:
-        template, mask = self._load(spec)
-        gray = self._gray(frame)
-        frame_height, frame_width = gray.shape[:2]
-        left = top = 0
-        search = gray
-        if spec.roi is not None:
-            left, top, width, height = self.reference_roi(spec.roi, frame_width, frame_height)
-            search = gray[top : top + height, left : left + width]
-        scale = offline_template_scale(
-            spec.file_name,
-            frame_width,
-            frame_height,
-            reference_scale=spec.reference_scale,
-        )
-        scaled = self._resize_template(template, scale)
-        scaled_mask = self._resize_mask(mask, scale)
-        height, width = scaled.shape[:2]
-        if search.size == 0 or height > search.shape[0] or width > search.shape[1]:
-            return []
-        result = template_match_response(search, scaled, scaled_mask)
-        wanted = self.threshold_for(spec) if threshold is None else threshold
-        candidates = independent_pixel_valid_matches(
-            result,
-            search,
-            scaled,
-            scaled_mask,
-            template_threshold=wanted,
-            pixel_threshold=(spec.min_pixel_score or 0.0),
-            zncc_threshold=spec.min_zncc_score,
-            suppression_radius=(round(width * 0.65), round(height * 0.65)),
-            max_matches=max_results,
-        )
-        return [
-            MatchResult(
-                candidate.score,
-                (left + candidate.location[0], top + candidate.location[1]),
-                (width, height),
-                pixel_score=candidate.pixel_score,
-                zncc_score=candidate.zncc_score,
-            )
-            for candidate in candidates
-        ]
-
     def wait_template(
         self, spec: TemplateSpec, timeout: float, interval: float = 0.4
     ) -> MatchResult | None:
@@ -1129,6 +1146,13 @@ class Vision:
         timeout: float = 2.0,
         after_sleep: float = 0.8,
     ) -> bool:
+        """Wait for a template match to pass and click its detected center.
+
+        @param spec Template specification to wait for and click.
+        @param timeout Maximum wait duration in seconds.
+        @param after_sleep Seconds to sleep after clicking.
+        @returns True if matched and clicked; False on timeout.
+        """
         match = self.wait_template(spec, timeout)
         if match is None:
             return False
@@ -1216,7 +1240,19 @@ class Vision:
         *,
         raise_on_error: bool = False,
     ) -> list:
-        """Read client-coordinate OCR boxes; strict callers distinguish failure from no text."""
+        """Read client-coordinate OCR boxes; strict callers distinguish failure from no text.
+
+        @param frame Captured image frame.
+        @param name Label used for OCR logging and diagnostics.
+        @param roi Optional reference-resolution ``(x, y, width, height)`` crop.
+        @param relative_roi Optional normalized ``(left, top, right, bottom)`` crop.
+        @param target_height Target height passed to the OCR engine (0 preserves crop size).
+        @param minimum_threshold Optional lower bound overriding configured OCR threshold.
+        @param ocr_scale Positive upscale factor applied before OCR.
+        @param raise_on_error Re-raise ROI/engine errors instead of returning an empty list.
+        @returns List of OCR box objects translated back to client pixel coordinates.
+        @raises ValueError If both ROIs are given, ``ocr_scale <= 0``, or strict ROI is empty.
+        """
         offset_x = offset_y = 0
         target = frame
         if roi is not None and relative_roi is not None:
@@ -1278,27 +1314,16 @@ class Vision:
             return list(boxes)
         adjusted = []
         for box in boxes:
+            geometry = ocr_box_geometry(box)
             values = {
                 "name": getattr(box, "name", ""),
                 "confidence": getattr(box, "confidence", getattr(box, "score", None)),
-                "x": getattr(box, "x", None),
-                "y": getattr(box, "y", None),
-                "width": getattr(box, "width", None),
-                "height": getattr(box, "height", None),
+                "x": geometry[0] / ocr_scale + offset_x if geometry is not None else None,
+                "y": geometry[1] / ocr_scale + offset_y if geometry is not None else None,
+                "width": geometry[2] / ocr_scale if geometry is not None else None,
+                "height": geometry[3] / ocr_scale if geometry is not None else None,
             }
-            raw_box = getattr(box, "box", None)
-            if any(values[key] is None for key in ("x", "y", "width", "height")):
-                if raw_box is not None and len(raw_box) >= 4:
-                    values["x"], values["y"], values["width"], values["height"] = raw_box[:4]
-            if values["x"] is not None:
-                values["x"] = float(values["x"]) / ocr_scale + offset_x
-            if values["y"] is not None:
-                values["y"] = float(values["y"]) / ocr_scale + offset_y
-            if values["width"] is not None:
-                values["width"] = float(values["width"]) / ocr_scale
-            if values["height"] is not None:
-                values["height"] = float(values["height"]) / ocr_scale
-            if all(values[key] is not None for key in ("x", "y", "width", "height")):
+            if geometry is not None:
                 values["box"] = (
                     values["x"],
                     values["y"],
@@ -1320,7 +1345,18 @@ class Vision:
         *,
         raise_on_error: bool = False,
     ) -> str:
-        """Join OCR text, optionally preserving errors for safety-critical state observations."""
+        """Join OCR text, optionally preserving errors for safety-critical state observations.
+
+        @param frame Captured image frame.
+        @param name Label used for OCR logging and diagnostics.
+        @param roi Optional reference-resolution ``(x, y, width, height)`` crop.
+        @param relative_roi Optional normalized ``(left, top, right, bottom)`` crop.
+        @param target_height Target height passed to the OCR engine.
+        @param minimum_threshold Optional lower bound overriding configured OCR threshold.
+        @param ocr_scale Positive upscale factor applied before OCR.
+        @param raise_on_error Propagate OCR failures when True.
+        @returns Space-joined OCR text string.
+        """
         values = [
             str(getattr(box, "name", ""))
             for box in self.ocr_boxes(
@@ -1338,24 +1374,6 @@ class Vision:
         self._status(f"{name} OCR", text or "-")
         return text
 
-    def wait_ocr(
-        self,
-        patterns: Iterable[str],
-        timeout: float,
-        name: str,
-        roi: tuple[int, int, int, int] | None = None,
-        interval: float = 0.5,
-    ) -> str | None:
-        compiled = [re.compile(pattern, re.IGNORECASE) for pattern in patterns]
-        end_at = monotonic() + max(0.0, timeout)
-        while monotonic() <= end_at:
-            text = self.ocr_text(self.capture(), name, roi)
-            normalized = self.simplify(text)
-            if any(pattern.search(normalized) for pattern in compiled):
-                return text
-            self.task.sleep(interval)
-        return None
-
     def click_ocr(
         self,
         patterns: Iterable[str],
@@ -1363,19 +1381,24 @@ class Vision:
         after_sleep: float = 0.8,
         name: str = "跑图跑商",
     ) -> bool:
+        """Capture a frame, match OCR boxes against regex patterns, and click the first hit.
+
+        @param patterns Iterable of case-insensitive regex pattern strings.
+        @param roi Optional reference-resolution ``(x, y, width, height)`` search crop.
+        @param after_sleep Seconds to sleep after clicking.
+        @param name Label used for OCR diagnostics.
+        @returns True if a matching OCR box with a valid center was clicked.
+        """
         frame = self.capture()
         compiled = [re.compile(pattern, re.IGNORECASE) for pattern in patterns]
         for box in self.ocr_boxes(frame, name, roi):
             text = self.simplify(str(getattr(box, "name", "")))
             if not any(pattern.search(text) for pattern in compiled):
                 continue
-            attrs = tuple(getattr(box, key, None) for key in ("x", "y", "width", "height"))
-            if any(value is None for value in attrs):
+            center = ocr_box_pixel_center(box)
+            if center is None:
                 continue
-            x, y, width, height = (float(value) for value in attrs)
-            self.click_client(
-                (round(x + width / 2), round(y + height / 2)), frame.shape, after_sleep
-            )
+            self.click_client(center, frame.shape, after_sleep)
             return True
         return False
 

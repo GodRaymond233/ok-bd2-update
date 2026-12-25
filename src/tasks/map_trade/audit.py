@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import json
-import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 from src.tasks.map_trade.models import COLLECTABLE_CARDS
 from src.tasks.map_trade.progress import UTC_PLUS_8, ledger_path, weekly_cycle_key
+from src.utils.json_store import atomic_write_json, read_json_dict_with_corrupt_backup
 
 COLLECTION_VISUAL_AUDIT_SCHEMA_VERSION = 1
 DEFAULT_COLLECTION_VISUAL_AUDIT_FILENAME = "map_collection_visual_status.json"
@@ -35,6 +34,10 @@ class CollectionVisualAuditStore:
         self.state: dict | None = None
 
     def load(self) -> dict:
+        """Load the current week's visual card-status audit document.
+
+        @returns Audit dictionary scoped to the active weekly cycle.
+        """
         now = self.now_provider()
         week = weekly_cycle_key(now)
         raw = self._read_json()
@@ -75,6 +78,14 @@ class CollectionVisualAuditStore:
         conflict_card_ids: list[str] | tuple[str, ...] = (),
         completed: bool,
     ) -> dict:
+        """Merge sanitized card observations from one scan and record scan metadata.
+
+        @param cards Mapping of card_id to visual status payload.
+        @param missing_card_ids Card IDs not observed during this scan.
+        @param conflict_card_ids Card IDs whose signals conflicted.
+        @param completed Whether the scan completed across expected cards.
+        @returns Updated and persisted audit dictionary.
+        """
         state = self.load()
         sanitized = {
             str(card_id): value
@@ -108,27 +119,9 @@ class CollectionVisualAuditStore:
         }
 
     def _read_json(self) -> dict:
-        if not self.path.exists():
-            return {}
-        try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-            return value if isinstance(value, dict) else {}
-        except (OSError, TypeError, ValueError):
-            try:
-                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                backup = self.path.with_suffix(f".corrupt-{stamp}.json")
-                shutil.copy2(self.path, backup)
-            except OSError:
-                pass
-            return {}
+        return read_json_dict_with_corrupt_backup(self.path)
 
     def _save(self) -> None:
         if self.state is None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        temporary.write_text(
-            json.dumps(self.state, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        temporary.replace(self.path)
+        atomic_write_json(self.path, self.state, indent=2, sort_keys=True)

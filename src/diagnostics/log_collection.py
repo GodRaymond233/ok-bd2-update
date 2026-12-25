@@ -165,10 +165,7 @@ def scan(paths, cutoff, *, scan_bytes=MAX_SCAN_BYTES, file_limit=MAX_SOURCE_FILE
     return records, coverage, omissions
 
 
-def collect(
-    paths, cutoff, redactor, *, budget=4 * 1024 * 1024, scan_bytes=MAX_SCAN_BYTES, anchors=()
-):
-    records, coverage, omissions = scan(paths, cutoff, scan_bytes=scan_bytes)
+def _select_candidate_groups(records, anchors, omissions):
     candidates = [
         i
         for i, r in enumerate(records)
@@ -194,7 +191,12 @@ def collect(
             groups.append({"first": moment, "last": moment, "indices": [], "runtime": anchor})
         else:
             matched["runtime"] = anchor
-    groups = groups[-5:]
+    return groups[-5:], omitted_groups
+
+
+def _build_digest_skeleton(
+    records, coverage, omissions, omitted_groups, cutoff, scan_bytes, budget, redactor
+):
     digest = {
         "version": 1,
         "cutoff": cutoff,
@@ -234,12 +236,19 @@ def collect(
         else:
             repeat_times[message][1] = record["time"]
     digest["repeats"] = [
-        {"message": redactor.redact(message[:1000]), "count": count,
-         "first_time": repeat_times[message][0], "last_time": repeat_times[message][1]}
+        {
+            "message": redactor.redact(message[:1000]),
+            "count": count,
+            "first_time": repeat_times[message][0],
+            "last_time": repeat_times[message][1],
+        }
         for message, count in repeats.most_common(20)
         if count > 1
     ]
-    digest = redact_tree(digest, redactor)
+    return redact_tree(digest, redactor)
+
+
+def _assemble_log_outputs(records, groups, digest, redactor, budget):
     omissions = digest["omissions"]
     reserve = min(MAX_DIGEST_BYTES, budget // 4)
     digest_limit = reserve - 4096
@@ -301,11 +310,6 @@ def collect(
                 "classification": "runtime_failure" if "runtime" in group else "candidate_only",
                 "event_count": len(group["indices"]),
                 "context_records": len(indices),
-                "retained_records": sum(i in used for i in indices),
-                "first_event": refs.get(essential[0]) if essential else None,
-                "last_event": refs.get(essential[-1]) if essential else None,
-                "context_first": next((refs[i] for i in indices if i in refs), None),
-                "context_last": next((refs[i] for i in reversed(indices) if i in refs), None),
                 "context_start_missing": not any(
                     r["time"] is not None and r["time"] <= group["first"] - 30 for r in records
                 ),
@@ -349,4 +353,26 @@ def collect(
         digest["repeat_statistics_truncated"] = True
     files = {name: "".join(text for _, text in chunks) for name, chunks in outputs.items()}
     files["recent-digest.json"] = encode_json(digest).decode("utf-8")
+    return files, omissions
+
+
+def collect(
+    paths, cutoff, redactor, *, budget=4 * 1024 * 1024, scan_bytes=MAX_SCAN_BYTES, anchors=()
+):
+    """Scan log files and assemble bounded ``incidents.log``, ``recent.log``, and digest JSON.
+
+    @param paths Ordered iterable of candidate log file paths.
+    @param cutoff Upper-bound Unix timestamp for included log records.
+    @param redactor Redactor applied to exported text and digest entries.
+    @param budget Maximum total UTF-8 output byte budget across generated files.
+    @param scan_bytes Maximum total raw bytes read across candidate source files.
+    @param anchors Optional runtime failure anchors prioritized over severity-only groups.
+    @returns Dict containing ``files``, ``sources``, and ``omissions`` lists.
+    """
+    records, coverage, omissions = scan(paths, cutoff, scan_bytes=scan_bytes)
+    groups, omitted_groups = _select_candidate_groups(records, anchors, omissions)
+    digest = _build_digest_skeleton(
+        records, coverage, omissions, omitted_groups, cutoff, scan_bytes, budget, redactor
+    )
+    files, omissions = _assemble_log_outputs(records, groups, digest, redactor, budget)
     return {"files": files, "sources": [c["file"] for c in coverage], "omissions": omissions}

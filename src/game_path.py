@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import os
 from collections.abc import Iterable
@@ -34,11 +35,20 @@ REGISTRY_VALUE_NAMES = (
 )
 
 
+def read_env_str(env: dict[str, str] | None, key: str, default: str = "") -> str:
+    return (env if env is not None else os.environ).get(key, default).strip()
+
+
+def parse_csv_exe_names(raw: str, default: str | None = None) -> list[str]:
+    names = [_clean_path_part(part) for part in raw.split(",")]
+    cleaned = [name for name in names if name]
+    if cleaned:
+        return cleaned
+    return [default] if default else []
+
+
 def get_game_exe_names(env: dict[str, str] | None = None) -> list[str]:
-    value = _env(env, ENV_GAME_EXE, DEFAULT_GAME_EXE)
-    names = [_clean_path_part(part) for part in value.split(",")]
-    names = [name for name in names if name]
-    return names or [DEFAULT_GAME_EXE]
+    return parse_csv_exe_names(read_env_str(env, ENV_GAME_EXE, DEFAULT_GAME_EXE), DEFAULT_GAME_EXE)
 
 
 def get_game_exe_config_value(env: dict[str, str] | None = None) -> str | list[str]:
@@ -47,10 +57,10 @@ def get_game_exe_config_value(env: dict[str, str] | None = None) -> str | list[s
 
 
 def get_launcher_exe_names(env: dict[str, str] | None = None) -> list[str]:
-    value = _env(env, ENV_LAUNCHER_EXE, DEFAULT_LAUNCHER_EXE)
-    names = [_clean_path_part(part) for part in value.split(",")]
-    names = [name for name in names if name]
-    return names or [DEFAULT_LAUNCHER_EXE]
+    return parse_csv_exe_names(
+        read_env_str(env, ENV_LAUNCHER_EXE, DEFAULT_LAUNCHER_EXE),
+        DEFAULT_LAUNCHER_EXE,
+    )
 
 
 def get_launcher_exe_config_value(env: dict[str, str] | None = None) -> str | list[str]:
@@ -334,15 +344,6 @@ def calculate_pc_exe_path(running_path: str | os.PathLike[str] | None) -> str:
     return resolve_launcher_exe_path(running_path)
 
 
-def seed_device_manager_game_path(device_manager, env: dict[str, str] | None = None) -> str:
-    """Seed a direct game path for diagnostics; normal startup seeds the Starter."""
-    path = resolve_game_exe_path(env=env)
-    if path and getattr(device_manager, "config", None) is not None:
-        if device_manager.config.get("pc_full_path") != path:
-            device_manager.config["pc_full_path"] = path
-    return path
-
-
 def seed_device_manager_launch_path(device_manager, env: dict[str, str] | None = None) -> str:
     path = resolve_launcher_exe_path(env=env)
     if path and getattr(device_manager, "config", None) is not None:
@@ -351,8 +352,7 @@ def seed_device_manager_launch_path(device_manager, env: dict[str, str] | None =
     return path
 
 
-def _env(env: dict[str, str] | None, key: str, default: str) -> str:
-    return (env if env is not None else os.environ).get(key, default).strip()
+_env = read_env_str
 
 
 def _clean_path_part(value: object) -> str:
@@ -463,32 +463,31 @@ def _registry_install_values() -> Iterable[str]:
     views = (0, winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY)
 
     values: list[str] = []
-    for hive in hives:
-        for subkey in subkeys:
-            for view in views:
-                try:
-                    with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view) as root_key:
-                        count = winreg.QueryInfoKey(root_key)[0]
-                        for index in range(count):
-                            try:
-                                app_key_name = winreg.EnumKey(root_key, index)
-                                app_values = _read_registry_app_values(
-                                    winreg,
-                                    root_key,
-                                    app_key_name,
-                                )
-                            except (OSError, ValueError):
-                                # 注册表键名是计长字符串，可能内嵌 \x00，
-                                # OpenKey 对此类名称抛 ValueError。
-                                continue
-
-                            searchable = " ".join(app_values.values()).lower()
-                            if not any(token in searchable for token in REGISTRY_MATCH_TOKENS):
-                                continue
-                            values.extend(app_values.get(name, "") for name in REGISTRY_VALUE_NAMES)
-                except OSError:
-                    continue
+    for hive, subkey, view in itertools.product(hives, subkeys, views):
+        values.extend(_scan_registry_uninstall_root(winreg, hive, subkey, view))
     return [value for value in values if value]
+
+
+def _scan_registry_uninstall_root(winreg, hive, subkey: str, view: int) -> list[str]:
+    try:
+        root_context = winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view)
+    except OSError:
+        return []
+
+    matched_values: list[str] = []
+    with root_context as root_key:
+        count = winreg.QueryInfoKey(root_key)[0]
+        for index in range(count):
+            try:
+                app_key_name = winreg.EnumKey(root_key, index)
+                app_values = _read_registry_app_values(winreg, root_key, app_key_name)
+            except (OSError, ValueError):
+                # 注册表键名是计长字符串，可能内嵌 \x00，OpenKey 对此类名称抛 ValueError。
+                continue
+            searchable = " ".join(app_values.values()).lower()
+            if any(token in searchable for token in REGISTRY_MATCH_TOKENS):
+                matched_values.extend(app_values.get(name, "") for name in REGISTRY_VALUE_NAMES)
+    return matched_values
 
 
 def _read_registry_app_values(winreg, root_key, app_key_name: str) -> dict[str, str]:
@@ -504,14 +503,17 @@ def _read_registry_app_values(winreg, root_key, app_key_name: str) -> dict[str, 
 
 
 def _extract_registry_path(value: str) -> str:
-    text = _clean_path_part(value)
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    if raw.startswith('"'):
+        end = raw.find('"', 1)
+        if end > 1:
+            return _clean_path_part(raw[1:end])
+
+    text = _clean_path_part(raw)
     if not text:
         return ""
-
-    if text.startswith('"'):
-        end = text.find('"', 1)
-        if end > 1:
-            return text[1:end]
 
     lower_text = text.lower()
     exe_index = lower_text.find(".exe")

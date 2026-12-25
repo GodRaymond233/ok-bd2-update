@@ -26,26 +26,33 @@ import os
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from datetime import timedelta
 
 from ok import Logger
 from ok.util.file import get_relative_path, read_json_file, write_json_file
 
 from src.tasks.BaseBD2Task import task_info_snapshot
-from src.tasks.collection.cycle import COLLECTION_REFRESH_HOUR
+from src.utils.activity_screen import ACTIVITY_DAILY_NAME
+from src.utils.beijing_time import (
+    ACTIVITY_REFRESH_HOUR,
+    COLLECTION_REFRESH_HOUR,
+    DAILY_REFRESH_HOUR,
+    day_start_ts,
+    to_beijing_datetime,
+    week_start_ts,
+)
+from src.utils.beijing_time import (
+    BEIJING_TZ as BEIJING_TZ,
+)
 
 logger = Logger.get_logger(__name__)
-
-# Daily task anchors use Beijing time (UTC+8, no DST); collection uses its own 08:00 anchor.
-BEIJING_TZ = timezone(timedelta(hours=8))
-DAILY_REFRESH_HOUR = 4
-ACTIVITY_REFRESH_HOUR = 8
 
 STORE_VERSION = 1
 RETIRED_STAGE_LIMIT = 64
 DEFAULT_FILE = ("configs", "task_run_history.json")
 RECENT_LIMIT = 300
+SECONDS_PER_DAY = 86400
+RECENT_DETAIL_CHAR_LIMIT = 4000
 
 # Status texts containing any of these markers never count as a completion.
 # Match explicit failure/safety wording instead of the bare ``停止`` token:
@@ -67,8 +74,8 @@ _FAILURE_MARKERS = (
 _NO_FAILURE_VALUES = frozenset({"", "-", "0", "无", "[]", "none", "false"})
 
 
-def _to_beijing(ts: float) -> datetime:
-    return datetime.fromtimestamp(ts, tz=BEIJING_TZ)
+def _to_beijing(ts: float):
+    return to_beijing_datetime(ts)
 
 
 def pvp_settlement_end_ts(now: float | None = None) -> float | None:
@@ -81,25 +88,9 @@ def pvp_settlement_end_ts(now: float | None = None) -> float | None:
     return moment.replace(hour=8, minute=0, second=0, microsecond=0).timestamp()
 
 
-def day_start_ts(now: float | None = None, *, refresh_hour: int = DAILY_REFRESH_HOUR) -> float:
-    """Return the current daily refresh anchor in Beijing time."""
-    moment = _to_beijing(time.time() if now is None else now)
-    anchor = moment.replace(hour=refresh_hour, minute=0, second=0, microsecond=0)
-    if moment < anchor:
-        anchor -= timedelta(days=1)
-    return anchor.timestamp()
-
-
-def week_start_ts(now: float | None = None, *, refresh_hour: int = DAILY_REFRESH_HOUR) -> float:
-    """Return the current Monday refresh anchor in Beijing time."""
-    day_start = _to_beijing(day_start_ts(now, refresh_hour=refresh_hour))
-    monday = day_start - timedelta(days=day_start.weekday())
-    return monday.timestamp()
-
-
 def task_day_start_ts(task_name: str, now: float | None = None) -> float:
     return day_start_ts(now, refresh_hour=(
-        ACTIVITY_REFRESH_HOUR if task_name == "每日活动" else DAILY_REFRESH_HOUR
+        ACTIVITY_REFRESH_HOUR if task_name == ACTIVITY_DAILY_NAME else DAILY_REFRESH_HOUR
     ))
 
 
@@ -112,9 +103,9 @@ def activity_record_cycle(record: dict) -> float | None:
         if scope != day_start_ts(scope):
             return None
         submitted = record.get("evidence", {}).get("submitted_at", record.get("time"))
-        if submitted is None or not scope <= float(submitted) < scope + 86400:
+        if submitted is None or not scope <= float(submitted) < scope + SECONDS_PER_DAY:
             return None
-        return task_day_start_ts("每日活动", float(submitted))
+        return task_day_start_ts(ACTIVITY_DAILY_NAME, float(submitted))
     except (KeyError, TypeError, ValueError, OverflowError, OSError):
         return None
 
@@ -167,27 +158,6 @@ def run_state(task, info=None) -> str:
     if not is_successful_run(info):
         return "fail"
     return "done"
-
-
-def contains_joined_name(joined: Any, name: str) -> bool:
-    """Boundary-aware membership test for '、'-joined info lists.
-
-    Child names may themselves contain '、' (e.g. 公会、小屋、酒馆), so plain
-    split('、') corrupts them.  Elements of these lists are always whole
-    config keys, so an exact substring bounded by start/end or '、' is a
-    reliable membership test.
-    """
-    if not isinstance(joined, str) or not name:
-        return False
-    start = joined.find(name)
-    while start >= 0:
-        end = start + len(name)
-        before_ok = start == 0 or joined[start - 1] == "、"
-        after_ok = end == len(joined) or joined[end] == "、"
-        if before_ok and after_ok:
-            return True
-        start = joined.find(name, start + 1)
-    return False
 
 
 class RunHistoryStore:
@@ -271,7 +241,13 @@ class RunHistoryStore:
                 os.unlink(temporary)
 
     def stage(self, owner: str, step: str) -> dict:
-        """Read durable work evidence; unknown storage must never authorize spending."""
+        """Read durable work evidence; unknown storage must never authorize spending.
+
+        @param owner Task owner identifier (typically the task class name).
+        @param step Stage step key within the owner namespace.
+        @returns Deep copy of the stage record dict, or empty dict when absent.
+        @raises RuntimeError If the stage store or target record is corrupt/invalid.
+        """
         with self._lock:
             if self._stage_error:
                 raise RuntimeError("任务阶段记录损坏，停止消费，请先核对运行记录")
@@ -288,6 +264,17 @@ class RunHistoryStore:
             return copy.deepcopy(value)
 
     def save_stage(self, owner: str, step: str, state: str, scope: str, evidence=None) -> None:
+        """Atomically persist a durable stage state record.
+
+        @param owner Task owner identifier.
+        @param step Stage step key.
+        @param state One of ``done``, ``pending``, or ``deferred``.
+        @param scope Cycle/config scope string governing completion validity.
+        @param evidence Optional JSON-serializable evidence payload.
+        @returns None.
+        @raises ValueError If ``state`` is not an allowed stage state.
+        @raises RuntimeError If reading the current store or saving fails.
+        """
         if state not in {"done", "pending", "deferred"}:
             raise ValueError(state)
         with self._lock:
@@ -308,7 +295,14 @@ class RunHistoryStore:
                     if key.startswith(prefix) and self.stage(owner, key).get("state") == "pending"}
 
     def retire_stages(self, owner: str, expected: dict[str, dict], reason: str) -> None:
-        """Atomically retain unresolved evidence and remove only unchanged pending records."""
+        """Atomically retain unresolved evidence and remove only unchanged pending records.
+
+        @param owner Task owner identifier.
+        @param expected Snapshot mapping of step keys to pending records to retire.
+        @param reason Human-readable archival reason recorded alongside retired items.
+        @returns None.
+        @raises RuntimeError If any target record changed or saving fails.
+        """
         if not expected:
             return
         with self._lock:
@@ -344,6 +338,13 @@ class RunHistoryStore:
 
     def is_completed_today(self, task_name: str, now: float | None = None,
                            *, scope: str | None = None) -> bool:
+        """Check whether a task finished within its current daily refresh cycle.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @param scope Optional configuration scope required to match completion.
+        @returns True if the task counts as completed for today's cycle.
+        """
         record = self.last_run(task_name)
         if not record or (scope is not None and record.get("completion_scope", scope) != scope):
             return False
@@ -355,7 +356,7 @@ class RunHistoryStore:
                 and record.get("collection_cycle") == _to_beijing(anchor).date().isoformat()
             )
         cycle = record.get("daily_cycle")
-        if task_name == "每日活动":
+        if task_name == ACTIVITY_DAILY_NAME:
             anchor = task_day_start_ts(task_name, now)
             if self.pending_stages("ActivityDailyTask", ""):
                 return False
@@ -381,26 +382,44 @@ class RunHistoryStore:
             cycle == day_start_ts(now) if cycle is not None else completed >= day_start_ts(now)
         ))
 
-    def is_completed_this_week(self, task_name: str, now: float | None = None) -> bool:
+    def is_completed_this_week(
+        self,
+        task_name: str,
+        now: float | None = None,
+        *,
+        scope: str | None = None,
+    ) -> bool:
+        """Check whether a task finished within its current weekly refresh cycle.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @param scope Optional configuration scope required to match completion.
+        @returns True if the task counts as completed for this week's cycle.
+        """
         record = self.last_run(task_name)
-        completed = (record.get("completed", record["finished"] if record.get("ok") else 0)
-                     if record else 0)
+        if not record or (scope is not None and record.get("completion_scope", scope) != scope):
+            return False
+        completed = record.get("completed", record["finished"] if record.get("ok") else 0)
         if task_name == "每周跑图":
             anchor = week_start_ts(now, refresh_hour=COLLECTION_REFRESH_HOUR)
             return bool(
-                record and record.get("collection_period") == "weekly" and completed
+                record.get("collection_period") == "weekly" and completed
                 and record.get("collection_cycle") == _to_beijing(anchor).date().isoformat()
             )
         return bool(completed and completed >= week_start_ts(now))
 
     def is_completed(self, task_name: str, now: float | None = None,
                      *, scope: str | None = None) -> bool:
-        """Whether the task is complete for its current daily or weekly cycle."""
-        record = self.last_run(task_name)
-        if scope is not None and record and record.get("completion_scope", scope) != scope:
-            return False
+        """Check whether a task is complete for its current daily or weekly cycle.
+
+        @param task_name Task display name.
+        @param now Optional epoch timestamp override.
+        @param scope Optional configuration scope required to match completion.
+        @returns True when the task satisfies its active completion window.
+        """
         return self.is_completed_today(task_name, now=now, scope=scope) or (
-            task_name == "每周跑图" and self.is_completed_this_week(task_name, now=now)
+            task_name == "每周跑图"
+            and self.is_completed_this_week(task_name, now=now, scope=scope)
         )
 
     def record_task_done(
@@ -418,6 +437,14 @@ class RunHistoryStore:
         ``skipped`` keeps a run that did nothing in the history so the UI can say
         「已跳过」, without advancing ``completed``: 免费鲜血鸡尾酒耗尽、赛季结算
         都不算今日完成。
+
+        @param task Task instance with ``name`` and optional info/start_time.
+        @param finished Optional completion epoch timestamp; defaults to now.
+        @param started Optional start epoch timestamp for duration calculation.
+        @param ok Explicit success override; inferred from task info when None.
+        @param status Explicit status message override.
+        @param skipped When True, record the run without advancing ``completed``.
+        @returns None.
         """
         if task is None or not getattr(task, "name", None):
             return
@@ -427,8 +454,12 @@ class RunHistoryStore:
             info.get("PVP 结算休战") or info.get("PVP 跳过原因") or info.get("活动跳过原因"))))
         finished = time.time() if finished is None else finished
         if started is None:
-            started = getattr(task, "start_time", 0) or 0
-        duration = max(0.0, finished - started) if started else None
+            raw_started = getattr(task, "start_time", None)
+            started = float(raw_started) if raw_started is not None else None
+        has_valid_start = started is not None and (
+            started > 0 or getattr(task, "start_time", None) == 0.0
+        )
+        duration = max(0.0, finished - started) if has_valid_start else None
         if status is None:
             if skipped:
                 status = str(info.get("活动跳过原因") or info.get("PVP 跳过原因") or "赛季结算")
@@ -453,7 +484,7 @@ class RunHistoryStore:
             }
             if skipped:
                 record["skipped"] = True
-            if task.name == "每日活动":
+            if task.name == ACTIVITY_DAILY_NAME:
                 record["activity_cycle"] = (
                     info.get("活动周期") if successful else previous.get("activity_cycle")
                 )
@@ -465,7 +496,7 @@ class RunHistoryStore:
                 "duration": duration,
                 "ok": successful,
                 "status": status,
-                "details": {key: str(info[key])[:4000]
+                "details": {key: str(info[key])[:RECENT_DETAIL_CHAR_LIMIT]
                             for key in ("Error", "结果", "失败", "当前阶段")
                             if info.get(key) not in (None, "", "-")},
             }

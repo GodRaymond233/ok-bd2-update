@@ -44,7 +44,6 @@ ACTION_BACKGROUND_RECHECK_INTERVAL = 0.35
 USED_BACKGROUND_INTERFERENCE_MIN_ZNCC = 0.50
 USED_BACKGROUND_INTERFERENCE_MIN_PIXEL = 0.75
 USED_BACKGROUND_INTERFERENCE_MIN_GRADIENT = 0.48
-SKILL_FAILURE_EVIDENCE_LIMIT = 12
 SKILL_FAILURE_TEXT_LIMIT = 320
 SKILL_REFERENCE_SIZE = FHD_1080.size
 SKILL_GROUP_SWITCH_SETTLE_SECONDS = 0.8
@@ -154,9 +153,9 @@ class SkillFeedbackObservation:
     keyword: str = ""
 
 
-# The counter is positioned relative to the icon on the live client. Keeping
-# a fixed 1920x1080 ROI here can miss it after UI scaling or when the skill
-# row shifts, so all limited-action counters use the current match geometry.
+# Primary counter reads use calibrated relative HUD ROIs on the right-hand skill
+# ring, falling back to a secondary 720p-safe strip or the matched icon geometry
+# when resolution scaling shifts the slash glyph.
 SEARCH_ACTION = SkillAction(
     "探查",
     SEARCH_ICON,

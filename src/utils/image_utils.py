@@ -192,7 +192,21 @@ def stabilize_template_match(
     minimum_hits: int = STABLE_MATCH_MINIMUM_HITS,
     required_trailing_hits: int = STABLE_MATCH_TRAILING_HITS,
 ) -> tuple[StableMatchConsensus, tuple[int, ...]] | None:
-    """Observe stable positions in a bounded rolling sample window."""
+    """Observe stable positions in a bounded rolling sample window.
+
+    @param initial_match Initial passing match object exposing ``position``, ``size``, ``score``.
+    @param initial_frame_shape Shape tuple of the initial frame.
+    @param sample_match Callable returning ``(match, frame_shape)`` for the next sample.
+    @param passes Predicate deciding whether a sampled match is valid.
+    @param sleep Callable sleeping between samples.
+    @param on_sample Optional observer called with every sampled match.
+    @param sample_interval Delay in seconds between samples.
+    @param window_samples Rolling window size evaluated for consensus.
+    @param maximum_samples Maximum total samples before giving up.
+    @param minimum_hits Minimum hits required within the rolling window.
+    @param required_trailing_hits Required consecutive hits at the tail of the window.
+    @returns ``(StableMatchConsensus, last_frame_shape)`` or ``None`` if unstable.
+    """
 
     wanted_window = max(2, int(window_samples))
     wanted_maximum = max(wanted_window, int(maximum_samples))
@@ -322,9 +336,9 @@ def _resize_template_image(image: np.ndarray, scale: float, interpolation: int) 
 
 @lru_cache(maxsize=RESIZED_TEMPLATE_CACHE_ENTRIES)
 def _cached_template_resize(
-    data: bytes, shape: tuple[int, ...], dtype: str, scale: float, interpolation: int,
+    raw_bytes: bytes, shape: tuple[int, ...], dtype: str, scale: float, interpolation: int,
 ) -> np.ndarray:
-    image = np.frombuffer(data, dtype=dtype).reshape(shape)
+    image = np.frombuffer(raw_bytes, dtype=dtype).reshape(shape)
     return cv2.resize(image, None, fx=scale, fy=scale, interpolation=interpolation)
 
 
@@ -390,8 +404,6 @@ def masked_zncc(
         return -1.0
 
     score = float(np.dot(region_centered, template_centered) / denominator)
-    if not np.isfinite(score):
-        return -1.0
     return float(np.clip(score, -1.0, 1.0))
 
 
@@ -486,8 +498,7 @@ def _iter_response_peaks(
     """Yield independent peaks in score order within the permitted center region."""
     if response.ndim != 2 or response.size == 0:
         return
-    sanitize_template_response(response)
-    working = response.copy()
+    working = sanitize_template_response(response.copy())
     height, width = template_shape[:2]
     if center_bounds is not None:
         center_left, center_top, center_right, center_bottom = center_bounds
@@ -512,7 +523,7 @@ def _iter_response_peaks(
 
     for _ in range(max(1, int(maximum_candidates))):
         _minimum, score, _minimum_location, location = cv2.minMaxLoc(working)
-        if not np.isfinite(score) or score < template_threshold or score > 1.000001:
+        if score < template_threshold:
             return
         x, y = int(location[0]), int(location[1])
         yield float(score), (x, y)
@@ -521,6 +532,31 @@ def _iter_response_peaks(
         right = min(working.shape[1], x + suppression_x + 1)
         bottom = min(working.shape[0], y + suppression_y + 1)
         working[top:bottom, left:right] = -1.0
+
+
+def _iter_response_peak_regions(
+    response: np.ndarray,
+    search: np.ndarray,
+    template: np.ndarray,
+    *,
+    template_threshold: float,
+    center_bounds: tuple[int, int, int, int] | None,
+    suppression_radius: int | tuple[int, int] | None,
+    max_independent_candidates: int,
+) -> Iterator[tuple[float, tuple[int, int], np.ndarray]]:
+    height, width = template.shape[:2]
+    for score, (x, y) in _iter_response_peaks(
+        response,
+        template.shape,
+        template_threshold,
+        center_bounds,
+        suppression_radius,
+        max_independent_candidates,
+    ):
+        region = search[y : y + height, x : x + width]
+        if region.shape != template.shape:
+            break
+        yield score, (x, y), region
 
 
 def independent_match_candidates(
@@ -542,15 +578,16 @@ def independent_match_candidates(
     remains the strict compatibility path for generic callers.
     """
 
-    height, width = template.shape[:2]
     matches: list[TemplateCandidate] = []
-    for score, (x, y) in _iter_response_peaks(
-        response, template.shape, template_threshold, center_bounds,
-        suppression_radius, max_independent_candidates,
+    for score, (x, y), region in _iter_response_peak_regions(
+        response,
+        search,
+        template,
+        template_threshold=template_threshold,
+        center_bounds=center_bounds,
+        suppression_radius=suppression_radius,
+        max_independent_candidates=max_independent_candidates,
     ):
-        region = search[y : y + height, x : x + width]
-        if region.shape != template.shape:
-            break
         pixel_score, zncc_score, gradient_score, edge_score = template_candidate_evidence(
             region,
             template,
@@ -589,6 +626,17 @@ def best_pixel_valid_match(
     are examined in descending template-score order, making the first
     pixel-valid result equivalent to filtering all independent candidates by
     pixel similarity and sorting the survivors by template score.
+
+    @param response Template match response map.
+    @param search Search image array used for pixel/ZNCC validation.
+    @param template Template image array.
+    @param mask Optional binary mask matching ``template``.
+    @param template_threshold Minimum normalized template correlation score.
+    @param pixel_threshold Minimum pixel similarity score.
+    @param zncc_threshold Optional minimum masked ZNCC score.
+    @param center_bounds Optional ``(left, top, right, bottom)`` allowed center bounds.
+    @param max_independent_candidates Upper bound on peaks inspected.
+    @returns Best ``PixelValidMatch`` or ``None`` if no peak passes all gates.
     """
 
     matches = independent_pixel_valid_matches(
@@ -620,15 +668,32 @@ def independent_pixel_valid_matches(
     max_matches: int = 60,
     max_independent_candidates: int = 4096,
 ) -> tuple[PixelValidMatch, ...]:
-    """Enumerate independent dual-valid candidates in template-score order."""
+    """Enumerate independent dual-valid candidates in template-score order.
 
-    height, width = template.shape[:2]
+    @param response Template match response map.
+    @param search Search image array used for pixel/ZNCC validation.
+    @param template Template image array.
+    @param mask Optional binary mask matching ``template``.
+    @param template_threshold Minimum normalized template correlation score.
+    @param pixel_threshold Minimum pixel similarity score.
+    @param zncc_threshold Optional minimum masked ZNCC score.
+    @param center_bounds Optional ``(left, top, right, bottom)`` allowed center bounds.
+    @param suppression_radius Non-maximum suppression radius (int or ``(rx, ry)``).
+    @param max_matches Maximum number of valid matches to return.
+    @param max_independent_candidates Upper bound on response peaks inspected.
+    @returns Tuple of ``PixelValidMatch`` entries sorted by descending template score.
+    """
+
     matches: list[PixelValidMatch] = []
-    for score, (x, y) in _iter_response_peaks(
-        response, template.shape, template_threshold, center_bounds,
-        suppression_radius, max_independent_candidates,
+    for score, (x, y), region in _iter_response_peak_regions(
+        response,
+        search,
+        template,
+        template_threshold=template_threshold,
+        center_bounds=center_bounds,
+        suppression_radius=suppression_radius,
+        max_independent_candidates=max_independent_candidates,
     ):
-        region = search[y : y + height, x : x + width]
         candidate_pixel_score = pixel_similarity(region, template, mask)
         candidate_zncc_score = (
             masked_zncc(region, template, mask)
@@ -726,3 +791,25 @@ def reference_roi_frame(
     right = left + roi_width
     bottom = top + roi_height
     return left, top, image[top:bottom, left:right]
+
+
+def points_within(
+    point_a: tuple[float, float] | None,
+    point_b: tuple[float, float] | None,
+    tolerance: float,
+) -> bool:
+    """Return True when two 2D points exist and lie within Chebyshev distance ``tolerance``."""
+    if point_a is None or point_b is None:
+        return False
+    return max(abs(point_a[0] - point_b[0]), abs(point_a[1] - point_b[1])) <= tolerance
+
+
+def measure_claim_button_brightness(frame: np.ndarray, box: object) -> float | None:
+    """Sample median BGR brightness just below a button's OCR text box to avoid dark glyphs."""
+    height, width = frame.shape[:2]
+    left = max(0, round(box.x + box.width * 0.15))
+    right = min(width, round(box.x + box.width * 0.85))
+    top = max(0, round(box.y + box.height))
+    bottom = min(height, round(top + box.height * 0.35))
+    fill = frame[top:bottom, left:right, :3]
+    return float(np.median(fill)) if fill.size else None

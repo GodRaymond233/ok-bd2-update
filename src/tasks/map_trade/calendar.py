@@ -5,17 +5,22 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
 from src.tasks.map_trade.models import KNOWN_SHOPS, CalendarEntry
+from src.utils.beijing_time import (
+    BEIJING_TZ,
+    PURCHASE_STOCK_REFRESH_HOUR,
+    SALE_PRICE_REFRESH_HOUR,
+    to_beijing_datetime,
+)
+from src.utils.json_store import atomic_write_json
 
 CALENDAR_SCHEMA_VERSION = 1
 MAX_CALENDAR_BYTES = 256 * 1024
-UTC_PLUS_8 = timezone(timedelta(hours=8), name="UTC+8")
-SALE_PRICE_REFRESH_HOUR = 23
-PURCHASE_STOCK_REFRESH_HOUR = 8
+UTC_PLUS_8 = BEIJING_TZ
 MAX_CALENDAR_CACHE_AGE = timedelta(hours=24)
 BUNDLED_CALENDAR_HISTORY = (
     (date(2026, 11, 19), "price_calendar.20260728.v1.json"),
@@ -25,14 +30,15 @@ BUNDLED_CALENDAR_HISTORY = (
 
 def _china_time(now: datetime) -> datetime:
     """Return a deterministic UTC+8 time, treating naive inputs as local game time."""
-
-    if now.tzinfo is None:
-        return now.replace(tzinfo=UTC_PLUS_8)
-    return now.astimezone(UTC_PLUS_8)
+    return to_beijing_datetime(now, naive_as_beijing=True)
 
 
 def sale_price_calendar_date(now: datetime) -> date:
-    """Return the sale-table date; the next day's prices start at 23:00 UTC+8."""
+    """Return the active sale-table date; next day's prices begin at 23:00 UTC+8.
+
+    @param now Current timestamp (naive values are treated as Beijing time).
+    @returns Calendar date whose sale-price entries apply.
+    """
 
     localized = _china_time(now)
     if localized.hour >= SALE_PRICE_REFRESH_HOUR:
@@ -41,7 +47,11 @@ def sale_price_calendar_date(now: datetime) -> date:
 
 
 def purchase_stock_date(now: datetime) -> date:
-    """Return the active purchase-stock date; new stock starts at 08:00 UTC+8."""
+    """Return the active purchase-stock date; new stock begins at 08:00 UTC+8.
+
+    @param now Current timestamp (naive values are treated as Beijing time).
+    @returns Purchase stock cycle date.
+    """
 
     localized = _china_time(now)
     if localized.hour < PURCHASE_STOCK_REFRESH_HOUR:
@@ -81,6 +91,13 @@ class LoadedCalendar:
 
 
 def parse_calendar_payload(payload: str | bytes | dict, source: str = "payload") -> LoadedCalendar:
+    """Validate and parse a JSON price-calendar payload covering days 1-31.
+
+    @param payload Raw JSON bytes, JSON string, or decoded mapping.
+    @param source Human-readable origin label recorded on the loaded calendar.
+    @returns Validated LoadedCalendar instance.
+    @raises ValueError If schema version, timezone, dates, or entries are invalid.
+    """
     if isinstance(payload, bytes):
         payload = payload.decode("utf-8")
     if isinstance(payload, str):
@@ -122,11 +139,8 @@ def parse_calendar_payload(payload: str | bytes | dict, source: str = "payload")
             sell = raw.get("sell", True)
             if not isinstance(sell, bool):
                 raise ValueError(f"第 {day} 日 sell 必须是布尔值")
-            raw_reserve = raw.get("reserve", 0)
-            if isinstance(raw_reserve, bool) or not isinstance(raw_reserve, int):
-                raise ValueError(f"第 {day} 日 reserve 必须是非负整数")
-            reserve = raw_reserve
-            if reserve < 0:
+            reserve = raw.get("reserve", 0)
+            if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0:
                 raise ValueError(f"第 {day} 日 reserve 必须是非负整数")
             if not item or not shop:
                 raise ValueError(f"第 {day} 日条目缺少 item/shop")
@@ -212,6 +226,15 @@ class PriceCalendarClient:
         use_bundled: bool = True,
         market_date: date | None = None,
     ) -> LoadedCalendar:
+        """Load the trade price calendar from bundled, manual, online, or cached sources.
+
+        @param use_online Attempt configured online calendar sources when bundled is disabled.
+        @param manual_text Manual calendar definition used when both bundled and online are off.
+        @param use_bundled Prefer the packaged calendar matching ``market_date``.
+        @param market_date Optional sale-price date override for bundled history selection.
+        @returns Loaded and validated price calendar.
+        @raises RuntimeError If neither online sources nor a fresh local cache are available.
+        """
         if use_bundled:
             active_date = market_date or sale_price_calendar_date(self._now())
             path = self.bundled_path
@@ -256,10 +279,10 @@ class PriceCalendarClient:
                 continue
 
         cached = self._calendar_from_envelope(cached_envelope)
-        cache_expired = _cache_is_expired(cached_envelope, now)
-        if cached is not None and not cache_expired:
+        is_cache_expired = _cache_is_expired(cached_envelope, now)
+        if cached is not None and not is_cache_expired:
             return cached
-        if cached_envelope is not None and cache_expired:
+        if cached_envelope is not None and is_cache_expired:
             raise RuntimeError("在线价表不可用，本地缓存已过期")
         raise RuntimeError("在线价表和本地缓存均不可用")
 
@@ -299,7 +322,6 @@ class PriceCalendarClient:
             return loaded, payload, str(response.headers.get("ETag", ""))
 
     def _write_cache(self, payload: bytes, etag: str, source: str) -> None:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         parsed = json.loads(payload.decode("utf-8"))
         envelope = {
             "cached_at": self._now().isoformat(timespec="seconds"),
@@ -307,9 +329,7 @@ class PriceCalendarClient:
             "source": source,
             "payload": parsed,
         }
-        temp = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
-        temp.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
-        temp.replace(self.cache_path)
+        atomic_write_json(self.cache_path, envelope, indent=2)
 
     def _read_cache_envelope(self) -> dict | None:
         if not self.cache_path.exists():
@@ -317,7 +337,7 @@ class PriceCalendarClient:
         try:
             envelope = json.loads(self.cache_path.read_text(encoding="utf-8"))
             return envelope if isinstance(envelope, dict) else None
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return None
 
     @staticmethod

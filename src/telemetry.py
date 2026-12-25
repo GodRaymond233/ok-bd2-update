@@ -27,6 +27,7 @@ from typing import Callable
 
 from src.compat.backups import MARKER as CONFIG_VERSION_MARKER
 from src.compat.backups import installed_base, normalized_version
+from src.utils.beijing_time import to_beijing_datetime
 
 TELEMETRY_OPTION = "匿名版本与活跃统计"
 TELEMETRY_OPTION_DESCRIPTION = (
@@ -43,7 +44,6 @@ TELEMETRY_DISABLED_ENV = "OK_BD2_TELEMETRY_DISABLED"
 TELEMETRY_FORCE_ENV = "OK_BD2_TELEMETRY_FORCE"
 TELEMETRY_TIMEOUT_SECONDS = 3.0
 
-_BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
 _UUID_V4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     re.IGNORECASE,
@@ -67,10 +67,7 @@ def _parse_version_tuple(version: str) -> tuple[int, int, int] | None:
 
 
 def beijing_today(now: datetime.datetime | None = None) -> str:
-    current = now or datetime.datetime.now(datetime.timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=datetime.timezone.utc)
-    return current.astimezone(_BEIJING_TZ).strftime("%Y-%m-%d")
+    return to_beijing_datetime(now, naive_as_beijing=False).strftime("%Y-%m-%d")
 
 
 def default_state_path(env: dict[str, str] | None = None) -> Path:
@@ -251,6 +248,33 @@ def build_telemetry_ping(
 
     make_uuid = uuid_factory or (lambda: str(uuid.uuid4()))
 
+    def make_result(
+        *,
+        cid_value: str,
+        event: str,
+        prev_ver: str,
+        upgrade_via: str,
+        first_seen: str,
+        launcher: str,
+    ) -> tuple[dict, dict]:
+        payload = {
+            "cid": cid_value,
+            "event": event,
+            "ver": ver,
+            "prev_ver": prev_ver,
+            "upgrade_via": upgrade_via,
+            "channel": channel,
+            "os": os_label,
+        }
+        next_state = {
+            "cid": cid_value,
+            "first_seen_at": first_seen,
+            "last_version": ver,
+            "last_active_date": today,
+            "last_launcher_sig": launcher,
+        }
+        return payload, next_state
+
     if state is None:
         cid = make_uuid().lower()
         via = "legacy_migration" if had_existing_configs else "new_install"
@@ -261,23 +285,14 @@ def build_telemetry_ping(
         )
         if prev_ver and _parse_version_tuple(prev_ver) is None:
             prev_ver = ""
-        payload = {
-            "cid": cid,
-            "event": "install",
-            "ver": ver,
-            "prev_ver": prev_ver,
-            "upgrade_via": via,
-            "channel": channel,
-            "os": os_label,
-        }
-        next_state = {
-            "cid": cid,
-            "first_seen_at": today,
-            "last_version": ver,
-            "last_active_date": today,
-            "last_launcher_sig": launcher_sig,
-        }
-        return payload, next_state
+        return make_result(
+            cid_value=cid,
+            event="install",
+            prev_ver=prev_ver,
+            upgrade_via=via,
+            first_seen=today,
+            launcher=launcher_sig,
+        )
 
     cid = state["cid"].lower()
     last_ver = normalized_version(str(state.get("last_version") or ""))
@@ -294,42 +309,24 @@ def build_telemetry_ping(
             via = "installer_upgrade"
         else:
             via = "hot_update"
-        payload = {
-            "cid": cid,
-            "event": "upgrade",
-            "ver": ver,
-            "prev_ver": last_ver if prev_tuple is not None else "",
-            "upgrade_via": via,
-            "channel": channel,
-            "os": os_label,
-        }
-        next_state = {
-            "cid": cid,
-            "first_seen_at": first_seen_at,
-            "last_version": ver,
-            "last_active_date": today,
-            "last_launcher_sig": launcher_sig or last_launcher_sig,
-        }
-        return payload, next_state
+        return make_result(
+            cid_value=cid,
+            event="upgrade",
+            prev_ver=last_ver if prev_tuple is not None else "",
+            upgrade_via=via,
+            first_seen=first_seen_at,
+            launcher=launcher_sig or last_launcher_sig,
+        )
 
     if last_active_date != today:
-        payload = {
-            "cid": cid,
-            "event": "active",
-            "ver": ver,
-            "prev_ver": "",
-            "upgrade_via": "none",
-            "channel": channel,
-            "os": os_label,
-        }
-        next_state = {
-            "cid": cid,
-            "first_seen_at": first_seen_at,
-            "last_version": ver,
-            "last_active_date": today,
-            "last_launcher_sig": launcher_sig or last_launcher_sig,
-        }
-        return payload, next_state
+        return make_result(
+            cid_value=cid,
+            event="active",
+            prev_ver="",
+            upgrade_via="none",
+            first_seen=first_seen_at,
+            launcher=launcher_sig or last_launcher_sig,
+        )
 
     return None, state
 
@@ -372,12 +369,12 @@ def run_startup_telemetry(
     """Synchronously evaluate and send at most one startup ping; returns True if sent."""
     environ = os.environ if env is None else env
     force = environ.get(TELEMETRY_FORCE_ENV, "").strip().lower() in {"1", "true", "yes"}
-    if not force and installed_base(context.working_dir) is None:
-        return False
-    if not is_telemetry_enabled(context, env=environ):
-        return False
     target = resolve_endpoint(environ) if endpoint is None else endpoint.strip()
-    if not target:
+    if (
+        (not force and installed_base(context.working_dir) is None)
+        or not is_telemetry_enabled(context, env=environ)
+        or not target
+    ):
         return False
 
     path = state_path or default_state_path(environ)
@@ -406,9 +403,7 @@ def schedule_startup_telemetry(
 ) -> threading.Thread | None:
     """Fire startup telemetry in a daemon thread so startup is never delayed."""
     force = os.environ.get(TELEMETRY_FORCE_ENV, "").strip().lower() in {"1", "true", "yes"}
-    if not force and installed_base(context.working_dir) is None:
-        return None
-    if not resolve_endpoint():
+    if (not force and installed_base(context.working_dir) is None) or not resolve_endpoint():
         return None
 
     def _worker() -> None:

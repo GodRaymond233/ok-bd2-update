@@ -52,9 +52,44 @@ class ConfigVersionError(ValueError):
         self.backups = backups
 
 
+def is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def has_link_or_junction_ancestor(path: Path, *, stop_at: Path | None = None) -> Path | None:
+    if stop_at is not None:
+        current = path
+        while current != stop_at:
+            if is_link_or_junction(current):
+                return current
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        return None
+    for part in (path, *path.parents):
+        if is_link_or_junction(part):
+            return part
+    return None
+
+
+def legacy_electron_owned_paths(base: Path, working: Path) -> tuple[Path, ...]:
+    return (
+        base / "shell",
+        base / "shell-data",
+        working / "main_desktop.py",
+        working / "src/desktop",
+    )
+
+
 def regular_tree(root: Path) -> list[Path]:
-    """Never follow links out of the owned data directory, including Windows junctions."""
-    if root.is_symlink() or root.is_junction():
+    """List regular files under ``root`` without following symlinks or Windows junctions.
+
+    @param root Directory path to walk.
+    @returns Sorted list of regular file paths under ``root`` (empty if missing).
+    @raises ValueError If ``root`` or any descendant is a link, junction, or non-regular entry.
+    """
+    if is_link_or_junction(root):
         raise ValueError("配置或备份目录不能是符号链接或目录联接")
     result = []
     if not root.exists():
@@ -68,7 +103,7 @@ def regular_tree(root: Path) -> list[Path]:
     for directory, folders, files in os.walk(root, followlinks=False, onerror=unreadable):
         for name in folders + files:
             path = Path(directory) / name
-            if path.is_symlink() or path.is_junction():
+            if is_link_or_junction(path):
                 raise ValueError("配置或备份中存在链接，已停止操作")
             if path.is_file():
                 result.append(path)
@@ -98,10 +133,8 @@ class BackupStore:
     def _check_paths(self):
         base = installed_base(self.working) or self.working
         for path in (self.configs, self.root):
-            while path != base:
-                if path.is_symlink() or path.is_junction():
-                    raise ValueError("配置或备份路径不能经过链接")
-                path = path.parent
+            if has_link_or_junction_ancestor(path, stop_at=base) is not None:
+                raise ValueError("配置或备份路径不能经过链接")
 
     def _root(self):
         self._check_paths()
@@ -132,6 +165,15 @@ class BackupStore:
         journal.unlink()
 
     def create(self, version: str, reason: str, *, prune=True) -> dict:
+        """Create a verified immutable snapshot of the current config directory.
+
+        @param version Application version recorded in the snapshot manifest.
+        @param reason Snapshot reason label (e.g., ``"manual"`` or ``"version-change"``).
+        @param prune When True, enforce retention limits after committing the snapshot.
+        @returns Summary metadata dict describing the newly created backup.
+        @raises RuntimeError If the config directory changes while copying.
+        @raises ValueError If paths contain links or verification fails.
+        """
         self._root()
         files = regular_tree(self.configs)
         now = datetime.now(timezone.utc)
@@ -215,6 +257,12 @@ class BackupStore:
         return metadata
 
     def read(self, backup_id: str):
+        """Read and verify the manifest and files of a single backup snapshot.
+
+        @param backup_id Timestamped backup identifier matching ``BACKUP_ID``.
+        @returns Verified backup manifest dict.
+        @raises ValueError If the ID is invalid, files are tampered with, or manifest is corrupt.
+        """
         if not isinstance(backup_id, str) or not BACKUP_ID.fullmatch(backup_id):
             raise ValueError("无效的备份编号")
         self._check_paths()
@@ -227,6 +275,10 @@ class BackupStore:
         return metadata
 
     def list(self):
+        """List backups newest-first, marking unreadable snapshots as ``invalid``.
+
+        @returns List of backup summary dicts (or ``{"id": ..., "invalid": True}`` entries).
+        """
         if not self.root.exists():
             return []
         self._root()
@@ -240,6 +292,10 @@ class BackupStore:
         return result
 
     def prune(self):
+        """Remove oldest valid backups exceeding retention limits per reason group.
+
+        @returns None.
+        """
         valid = [item for item in self.list() if not item.get("invalid")]
         groups = (("manual", MAX_BACKUPS), ("pre-qt-migration", 1), (None, MAX_BACKUPS))
         for reason, limit in groups:
@@ -251,6 +307,13 @@ class BackupStore:
                 shutil.rmtree(self.root / item["id"])
 
     def prepare_startup(self, version: str):
+        """Recover interrupted restores, reject downgrades, and back up on version changes.
+
+        @param version Current application version string.
+        @returns Summary dict of the created backup, or ``None`` if version is unchanged.
+        @raises ConfigVersionError If existing configs come from a newer version.
+        @raises ValueError If recovery or directory integrity checks fail.
+        """
         self.recover_restore()
         version = normalized_version(version)
         regular_tree(self.configs)
@@ -268,10 +331,10 @@ class BackupStore:
         if (base is not None and base.name.lower() == "ok-bd2"
                 and previous_order is not None and current_order is not None
                 and previous_order[:3] <= (2, 2, 6) < current_order[:3]
-                and any(path.exists() for path in (
-                    base / "shell", base / "shell-data", self.working / "main_desktop.py",
-                    self.working / "src/desktop",
-                ))
+                and any(
+                    path.exists()
+                    for path in legacy_electron_owned_paths(base, self.working)
+                )
                 and not any(item.get("reason") == "pre-qt-migration" for item in self.list())):
             reason = "pre-qt-migration"
         result = self.create(previous, reason) if self.configs.exists() else None
@@ -282,6 +345,13 @@ class BackupStore:
         return result
 
     def restore(self, backup_id: str, version: str):
+        """Atomically replace the active configs with a verified version-matching backup.
+
+        @param backup_id Identifier of the backup snapshot to restore.
+        @param version Current application version that must match the backup manifest.
+        @returns Summary dict of the automatic ``before-restore`` safety backup.
+        @raises ValueError If the backup is invalid or belongs to a different version.
+        """
         self.recover_restore()
         metadata = self.read(backup_id)
         if metadata["version"] != normalized_version(version):
@@ -319,7 +389,12 @@ class BackupStore:
 
 
 def prepare_installed_configs(config):
-    """Automation entries call this under the executor lock, before ok.OK."""
+    """Prepare installed config snapshots under the executor lock before ``ok.OK``.
+
+    @param config Application config dict containing ``version`` and optional ``config_folder``.
+    @returns None.
+    @raises ConfigVersionError If installed configs belong to a newer version.
+    """
     working = Path.cwd()
     if installed_base(working) is not None:
         BackupStore(working, config.get("config_folder", "configs")).prepare_startup(

@@ -10,11 +10,12 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout
 from src.tasks.BaseBD2Task import task_info_snapshot
 from src.tasks.run_history import day_start_ts
 from src.tasks.today import find_batch, today_summary
-from src.ui.daily import DailyTab, ElidedLabel
+from src.ui.daily import DailyTab
 from src.ui.report import ReportTab
 from src.ui.segment_bar import SegmentBar, daily_states
 from src.ui.task_icons import FAILURE_PROMPT_OPTION, GROUPS
 from src.ui.text import tr
+from src.ui.widgets import ElidedLabel
 from src.utils.user_action_hint import USER_ACTION_KEY
 
 
@@ -26,6 +27,11 @@ def failure_detail(record):
 
 
 class FailureState(QObject):
+    """Persist and broadcast daily task failure records from runtime evidence.
+
+    @param evidence ``RuntimeEvidence`` instance emitting failure and success callbacks.
+    @param ledger Optional backing ``Config`` mapping; defaults to ``bd2_failure_ledger``.
+    """
     received = Signal(object)
     succeeded = Signal(str, float)
     changed = Signal()
@@ -140,6 +146,8 @@ class FailureBanner(QFrame):
         )
         state.changed.connect(self.refresh)
         theme.changed.connect(self.apply_theme)
+        # Host assumes ok-script exposes stack, content_layer, navigation, and ReportTab/DailyTab.
+        # DailyTab is optional; ReportTab must be present on the mounted window.
         window.stack.currentChanged.connect(self.schedule_refresh)
         window.content_layer.layout().insertWidget(0, self)
         self.apply_theme()

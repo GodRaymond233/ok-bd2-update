@@ -5,12 +5,11 @@ import os
 import shutil
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 from uuid import uuid4
 
-from src.tasks.collection.cycle import COLLECTION_REFRESH_HOUR
 from src.tasks.map_trade.data import SHOP_PURCHASE_REFERENCES
 from src.tasks.map_trade.models import (
     ABSORB_ONLY_VERIFIED_CARD_IDS,
@@ -23,8 +22,10 @@ from src.tasks.map_trade.models import (
     collection_action_name,
     collection_action_policy,
 )
+from src.utils.beijing_time import BEIJING_TZ, COLLECTION_REFRESH_HOUR
+from src.utils.json_store import atomic_write_json, read_json_dict_with_corrupt_backup
 
-UTC_PLUS_8 = timezone(timedelta(hours=8), name="UTC+8")
+UTC_PLUS_8 = BEIJING_TZ
 # Version 3 introduced role-specific weekly cards.  Version 4 added the
 # daily/card/role/action ledger.  Version 5 records cooking per recipe so a
 # partial cooking run remains safely resumable. Version 6 separates weekly
@@ -227,6 +228,11 @@ class ProgressStore:
             self._lock_file = None
 
     def load(self) -> ProgressState:
+        """Load the progress ledger, applying weekly/daily rollover and schema migrations.
+
+        @returns Loaded and normalized progress state for the active cycle.
+        @raises RuntimeError If the ledger schema is newer/unsupported or epoch records are corrupt.
+        """
         now = self.now_provider()
         week = weekly_cycle_key(now)
         day = daily_cycle_key(now)
@@ -292,6 +298,29 @@ class ProgressStore:
 
         return self._restore_current_week(raw, week, day, schema_version, cooldown_records)
 
+    def _restore_count_epochs(self, raw: dict) -> None:
+        for field_name in ("count_epochs", "count_reset_requests"):
+            values = raw.get(field_name, {})
+            if not isinstance(values, dict) or any(
+                action not in VALID_ACTION_NAMES or not isinstance(value, dict)
+                for action, value in values.items()
+            ):
+                raise RuntimeError("技能计数周期记录损坏，停止消费")
+            setattr(self.state, field_name, deepcopy(values))
+        for epoch in self.state.count_epochs.values():
+            if type(epoch.get("history_offset")) is not int or epoch["history_offset"] < 0:
+                raise RuntimeError("技能计数周期基线损坏，停止消费")
+        totals = {
+            "吸收": self.state.daily_absorbs,
+            "召集": self.state.daily_summons,
+            "压制": self.state.daily_suppressions,
+        }
+        if any(
+            epoch["history_offset"] > totals[action]
+            for action, epoch in self.state.count_epochs.items()
+        ):
+            raise RuntimeError("技能计数周期超出历史消耗，停止消费")
+
     def _restore_current_week(
         self, raw: dict, week: str, day: str, schema_version: int, cooldown_records: dict,
     ) -> ProgressState:
@@ -315,6 +344,7 @@ class ProgressStore:
         )
         archived_records.update(quarantine)
         cooking_week = str(raw.get("cooking_week", ""))
+        raw_visual = raw.get("visual_completions")
         self.state = ProgressState(
             weekly_key=week,
             daily_key=str(raw.get("daily_key", day)),
@@ -323,48 +353,26 @@ class ProgressStore:
             daily_summons=self._safe_nonnegative_int(raw.get("daily_summons", 0)),
             daily_suppressions=self._safe_nonnegative_int(raw.get("daily_suppressions", 0)),
             depleted_today=bool(raw.get("depleted_today", False)),
-            verified_cards=self._sanitize_verified_cards(
-                raw.get("verified_cards", []),
-                cards,
-            ),
+            verified_cards=self._sanitize_verified_cards(raw.get("verified_cards", []), cards),
             verified_card_policies=self._sanitize_verified_card_policies(
-                raw.get("verified_card_policies", {}),
-                cards,
+                raw.get("verified_card_policies", {}), cards,
             ),
             visual_completions={
                 card_id: "吸收" for card_id in ABSORB_ONLY_VERIFIED_CARD_IDS
-                if isinstance(raw.get("visual_completions"), dict)
-                and raw["visual_completions"].get(card_id) == "吸收"
+                if isinstance(raw_visual, dict) and raw_visual.get(card_id) == "吸收"
             },
             favorite_week=str(raw.get("favorite_week", "")),
             favorite_cards=self._sanitize_favorite_cards(raw.get("favorite_cards", [])),
             cooking_week=cooking_week,
             cooking_recipes=self._migrate_cooking_recipes(
-                raw,
-                cooking_week=cooking_week,
-                weekly_key=week,
+                raw, cooking_week=cooking_week, weekly_key=week,
             ),
             action_records=active_records,
             cooldown_records=cooldown_records,
             archived_action_records=archived_records,
             observed_counts=self._sanitize_observed_counts(raw.get("observed_counts", {})),
         )
-        for field_name in ("count_epochs", "count_reset_requests"):
-            values = raw.get(field_name, {})
-            if not isinstance(values, dict) or any(
-                action not in VALID_ACTION_NAMES or not isinstance(value, dict)
-                for action, value in values.items()
-            ):
-                raise RuntimeError("技能计数周期记录损坏，停止消费")
-            setattr(self.state, field_name, deepcopy(values))
-        for epoch in self.state.count_epochs.values():
-            if type(epoch.get("history_offset")) is not int or epoch["history_offset"] < 0:
-                raise RuntimeError("技能计数周期基线损坏，停止消费")
-        totals = {"吸收": self.state.daily_absorbs, "召集": self.state.daily_summons,
-                  "压制": self.state.daily_suppressions}
-        if any(epoch["history_offset"] > totals[action]
-               for action, epoch in self.state.count_epochs.items()):
-            raise RuntimeError("技能计数周期超出历史消耗，停止消费")
+        self._restore_count_epochs(raw)
         return self._migrate_loaded_state(raw, schema_version, excluded_actions, day)
 
     def _migrate_loaded_state(
@@ -518,6 +526,113 @@ class ProgressStore:
             )
         return policies
 
+    @staticmethod
+    def _sanitize_record_baseline(record: dict[str, object], state: str) -> None:
+        baseline_present = "baseline" in record
+        baseline = record.get("baseline")
+        invalid_baseline = False
+        if not isinstance(baseline, (list, tuple)) or len(baseline) != 2:
+            record.pop("baseline", None)
+            invalid_baseline = baseline_present
+        else:
+            try:
+                baseline_used, baseline_limit = int(baseline[0]), int(baseline[1])
+            except (TypeError, ValueError):
+                record.pop("baseline", None)
+                invalid_baseline = True
+            else:
+                if baseline_used < 0 or baseline_limit <= 0 or baseline_used > baseline_limit:
+                    record.pop("baseline", None)
+                    invalid_baseline = True
+                else:
+                    record["baseline"] = [baseline_used, baseline_limit]
+        if not invalid_baseline:
+            return
+        record["invalid_baseline"] = baseline
+        if state in {
+            CollectionActionState.ARMED.value,
+            CollectionActionState.CLICKED.value,
+            CollectionActionState.BLOCKED.value,
+            CollectionActionState.LOCAL_DONE.value,
+            CollectionActionState.PENDING.value,
+        }:
+            # A damaged count cannot prove that a persisted click did not consume.
+            record.update(
+                previous_state=state,
+                state=CollectionActionState.BLOCKED.value,
+                status=CollectionActionState.BLOCKED.value,
+                local_done=False,
+                pending=False,
+                reservation=True,
+                covered=False,
+                message="动作基线损坏，保留消费预留，需核对账本后恢复",
+            )
+        elif state == CollectionActionState.ARCHIVED.value:
+            record["reservation"] = False
+
+    @classmethod
+    def _sanitize_one_action_record(
+        cls,
+        key: str,
+        raw_value,
+        daily_key: str | None,
+        valid_states: set[str],
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        if not isinstance(raw_value, dict):
+            return None, {
+                "raw": repr(raw_value)[:320],
+                "key": key,
+                "state": CollectionActionState.ARCHIVED.value,
+                "status": CollectionActionState.ARCHIVED.value,
+                "reservation": False,
+            }
+        record = dict(raw_value)
+        record_daily = str(record.get("daily_key", ""))
+        card_id = str(record.get("card_id", ""))
+        role = str(record.get("map_role", ""))
+        action = str(record.get("action", ""))
+        canonical = "|".join((record_daily, card_id, role, action))
+        state = str(record.get("state", record.get("status", "")))
+        is_valid = (
+            bool(record_daily)
+            and card_id in VALID_CARD_IDS
+            and role in VALID_MAP_ROLE_NAMES
+            and action in VALID_ACTION_NAMES
+            and (role not in ESCAPE_SUPPRESS_ROLES or action == "压制")
+            and state in valid_states
+            and (
+                key == canonical
+                or (daily_key is None and key.startswith(canonical + "|attempt:"))
+            )
+            and (daily_key is None or record_daily == daily_key)
+        )
+        if not is_valid:
+            quarantined = dict(record)
+            quarantined["state"] = CollectionActionState.ARCHIVED.value
+            quarantined["status"] = CollectionActionState.ARCHIVED.value
+            quarantined["reservation"] = False
+            return None, quarantined
+        record["state"] = state
+        record["status"] = state
+        record["card_id"] = card_id
+        record["map_role"] = role
+        record["action"] = action
+        record["daily_key"] = record_daily
+        record["covered"] = bool(record.get("covered", False))
+        record["local_done"] = bool(record.get("local_done", False))
+        record["retry_reserve"] = cls._safe_nonnegative_int(record.get("retry_reserve", 0))
+        record["reservation"] = bool(
+            record.get("reservation", state in {
+                CollectionActionState.ARMED.value,
+                CollectionActionState.CLICKED.value,
+                CollectionActionState.LOCAL_DONE.value,
+                CollectionActionState.PENDING.value,
+                CollectionActionState.BLOCKED.value,
+            })
+        )
+        cls._sanitize_record_baseline(record, state)
+        return record, None
+
     @classmethod
     def _sanitize_action_records(
         cls,
@@ -531,107 +646,16 @@ class ProgressStore:
         records: dict[str, dict[str, object]] = {}
         for raw_key, raw_value in raw_records.items():
             key = str(raw_key)
-            quarantine_key = key if key.startswith("quarantine|") else f"quarantine|{key}"
-            if not isinstance(raw_value, dict):
-                if quarantine is not None:
-                    quarantine[quarantine_key] = {
-                        "raw": repr(raw_value)[:320],
-                        "key": key,
-                        "state": CollectionActionState.ARCHIVED.value,
-                        "status": CollectionActionState.ARCHIVED.value,
-                        "reservation": False,
-                    }
-                continue
-            record = dict(raw_value)
-            record_daily = str(record.get("daily_key", ""))
-            card_id = str(record.get("card_id", ""))
-            role = str(record.get("map_role", ""))
-            action = str(record.get("action", ""))
-            canonical = "|".join((record_daily, card_id, role, action))
-            state = str(record.get("state", record.get("status", "")))
-            valid = (
-                bool(record_daily)
-                and card_id in VALID_CARD_IDS
-                and role in VALID_MAP_ROLE_NAMES
-                and action in VALID_ACTION_NAMES
-                and (role not in ESCAPE_SUPPRESS_ROLES or action == "压制")
-                and state in valid_states
-                and (key == canonical or (
-                    daily_key is None and key.startswith(canonical + "|attempt:")
-                ))
-                and (daily_key is None or record_daily == daily_key)
+            record, quarantined = cls._sanitize_one_action_record(
+                key, raw_value, daily_key, valid_states,
             )
-            if not valid:
+            if quarantined is not None:
                 if quarantine is not None:
-                    quarantined = dict(record)
-                    quarantined["state"] = CollectionActionState.ARCHIVED.value
-                    quarantined["status"] = CollectionActionState.ARCHIVED.value
-                    quarantined["reservation"] = False
+                    quarantine_key = key if key.startswith("quarantine|") else f"quarantine|{key}"
                     quarantine[quarantine_key] = quarantined
                 continue
-            record["state"] = state
-            record["status"] = state
-            record["card_id"] = card_id
-            record["map_role"] = role
-            record["action"] = action
-            record["daily_key"] = record_daily
-            record["covered"] = bool(record.get("covered", False))
-            record["local_done"] = bool(record.get("local_done", False))
-            record["retry_reserve"] = cls._safe_nonnegative_int(record.get("retry_reserve", 0))
-            record["reservation"] = bool(
-                record.get("reservation", state in {
-                    CollectionActionState.ARMED.value,
-                    CollectionActionState.CLICKED.value,
-                    CollectionActionState.LOCAL_DONE.value,
-                    CollectionActionState.PENDING.value,
-                    CollectionActionState.BLOCKED.value,
-                })
-            )
-            baseline_present = "baseline" in record
-            baseline = record.get("baseline")
-            invalid_baseline = False
-            if not isinstance(baseline, (list, tuple)) or len(baseline) != 2:
-                record.pop("baseline", None)
-                invalid_baseline = baseline_present
-            else:
-                try:
-                    baseline_used, baseline_limit = int(baseline[0]), int(baseline[1])
-                except (TypeError, ValueError):
-                    record.pop("baseline", None)
-                    invalid_baseline = True
-                else:
-                    if (
-                        baseline_used < 0
-                        or baseline_limit <= 0
-                        or baseline_used > baseline_limit
-                    ):
-                        record.pop("baseline", None)
-                        invalid_baseline = True
-                    else:
-                        record["baseline"] = [baseline_used, baseline_limit]
-            if invalid_baseline:
-                record["invalid_baseline"] = baseline
-                if state in {
-                    CollectionActionState.ARMED.value,
-                    CollectionActionState.CLICKED.value,
-                    CollectionActionState.BLOCKED.value,
-                    CollectionActionState.LOCAL_DONE.value,
-                    CollectionActionState.PENDING.value,
-                }:
-                    # A damaged count cannot prove that a persisted click did not consume.
-                    record.update(
-                        previous_state=state,
-                        state=CollectionActionState.BLOCKED.value,
-                        status=CollectionActionState.BLOCKED.value,
-                        local_done=False,
-                        pending=False,
-                        reservation=True,
-                        covered=False,
-                        message="动作基线损坏，保留消费预留，需核对账本后恢复",
-                    )
-                elif state == CollectionActionState.ARCHIVED.value:
-                    record["reservation"] = False
-            records[key] = record
+            if record is not None:
+                records[key] = record
         return records
 
     @classmethod
@@ -691,25 +715,20 @@ class ProgressStore:
         state.action_records = {}
 
     def _read_json(self) -> dict:
-        if not self.path.exists():
-            return {}
-        try:
-            value = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(value, dict):
-                raise ValueError("账本根节点必须是对象")
-            return value
-        except (OSError, ValueError, TypeError) as err:
-            try:
-                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                backup = self.path.with_suffix(f".corrupt-{stamp}.json")
-                shutil.copy2(self.path, backup)
-            except OSError:
-                pass
-            raise RuntimeError(
+        return read_json_dict_with_corrupt_backup(
+            self.path,
+            non_dict_is_corrupt=True,
+            corrupt_error_message=(
                 f"账本无法读取，已尝试备份；不会新建空进度覆盖：{self.path}"
-            ) from err
+            ),
+        )
 
     def save(self) -> None:
+        """Atomically persist the current in-memory ledger state to disk.
+
+        @returns None. Does nothing when no state has been loaded yet.
+        @raises OSError If atomic persistence fails.
+        """
         if self.state is None:
             return
         if self.state.depleted_requirements is not None:
@@ -759,13 +778,7 @@ class ProgressStore:
             "count_epochs": self.state.count_epochs,
             "count_reset_requests": self.state.count_reset_requests,
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        temp_path.replace(self.path)
+        atomic_write_json(self.path, payload, indent=2, sort_keys=True)
 
     def _remember_weekly_action(self, record: dict, source: str) -> None:
         if str(record.get("map_role", "")) in ESCAPE_SUPPRESS_ROLES:
@@ -1108,6 +1121,12 @@ class ProgressStore:
         )
 
     def can_reserve_action(self, action: str, amount: int = 1) -> bool:
+        """Check whether the daily budget can safely reserve ``amount`` more casts.
+
+        @param action Collection action name or alias.
+        @param amount Number of casts to reserve.
+        @returns True when the action limit is unknown or has enough remaining headroom.
+        """
         action_name = self._action_name(action)
         if action_name not in VALID_ACTION_NAMES:
             return False
@@ -1454,6 +1473,64 @@ class ProgressStore:
         self.save()
         return True
 
+    def _eligible_pending_records(
+        self, action_name: str,
+    ) -> list[tuple[str, dict[str, object]]]:
+        state = self._require_state()
+        return sorted(
+            (
+                (key, record)
+                for key, record in state.action_records.items()
+                if str(record.get("action", "")) == action_name
+                and not record.get("retry_reserve")
+                and str(record.get("state", "")) in {
+                    CollectionActionState.PENDING.value,
+                    CollectionActionState.LOCAL_DONE.value,
+                    CollectionActionState.PREEXISTING_USED.value,
+                }
+                and bool(record.get("local_done", False))
+                and bool(record.get("pending", False))
+            ),
+            key=lambda item: item[0],
+        )
+
+    @staticmethod
+    def _record_baseline_used(record: dict[str, object]) -> int | None:
+        baseline = record.get("baseline")
+        if not (isinstance(baseline, (list, tuple)) and baseline):
+            return None
+        try:
+            return int(baseline[0])
+        except (TypeError, ValueError):
+            return None
+
+    def _settle_pending_by_delta(
+        self,
+        pending_records: list[tuple[str, dict[str, object]]],
+        observed: tuple[int, int],
+        *,
+        lower_bound: int,
+        positive_delta: int,
+    ) -> int:
+        used = observed[0]
+        settled = 0
+        for _key, record in pending_records:
+            if positive_delta <= 0:
+                break
+            if record.get("state") == CollectionActionState.SETTLED.value:
+                continue
+            baseline = record.get("baseline")
+            if isinstance(baseline, (list, tuple)) and baseline:
+                baseline_used = self._record_baseline_used(record)
+                if baseline_used is None or used <= baseline_used:
+                    continue
+            elif used <= lower_bound:
+                continue
+            self._settle_action_record(record, observed)
+            settled += 1
+            positive_delta -= 1
+        return settled
+
     def reconcile_pending(
         self, action: str, observed: tuple[int, int] | None, *, confirmed_limit: bool = False,
     ) -> int:
@@ -1475,17 +1552,11 @@ class ProgressStore:
         Records the snapshot already offered a delta chance stay on the
         delta path, keeping one consumed unit per settlement.
 
-        Args:
-            action: The collection action whose pending records are reconciled.
-            observed: A trusted absolute (used, limit) count, or None if unknown.
-            confirmed_limit: Stable ordinary and bordered OCR agree on capacity.
-
-        Returns:
-            The number of records settled. Zero also covers rejected evidence.
-            Accepted evidence and resulting settlements are persisted before return.
-
-        Raises:
-            OSError: Saving the updated count or settlement records fails.
+        @param action The collection action whose pending records are reconciled.
+        @param observed A trusted absolute (used, limit) count, or None if unknown.
+        @param confirmed_limit Stable ordinary and bordered OCR agree on capacity.
+        @returns Number of records settled (0 also covers rejected evidence).
+        @raises OSError Saving the updated count or settlement records fails.
         """
 
         state = self._require_state()
@@ -1498,65 +1569,31 @@ class ProgressStore:
             return 0
         used, observed_limit = accepted
         previous = state.observed_counts.get(action_name)
-        pending_records = sorted(
-            (
-                (key, record)
-                for key, record in state.action_records.items()
-                if str(record.get("action", "")) == action_name
-                and not record.get("retry_reserve")
-                and str(record.get("state", ""))
-                in {
-                    CollectionActionState.PENDING.value,
-                    CollectionActionState.LOCAL_DONE.value,
-                    CollectionActionState.PREEXISTING_USED.value,
-                }
-                and bool(record.get("local_done", False))
-                and bool(record.get("pending", False))
-            ),
-            key=lambda item: item[0],
-        )
+        pending_records = self._eligible_pending_records(action_name)
         baselines = []
         for _key, record in pending_records:
             baseline = record.get("baseline")
             if isinstance(baseline, (list, tuple)) and baseline:
-                try:
-                    baselines.append(max(0, int(baseline[0])))
-                except (TypeError, ValueError):
-                    continue
+                baseline_used = self._record_baseline_used(record)
+                if baseline_used is not None:
+                    baselines.append(max(0, baseline_used))
             else:
                 baselines.append(lower_bound)
-        if previous is None:
-            # Before any trusted absolute snapshot, the oldest eligible
-            # pending baseline is the conservative origin for a positive
-            # delta.  The persisted local lower bound remains a validity
-            # floor above, but must not inflate this origin.
-            trusted_base = min(baselines, default=lower_bound)
-        else:
-            # Once an absolute snapshot is trusted, every later delta is
-            # measured from that snapshot.  Local target commits may raise
-            # the lower bound in between maps; using it as a delta base would
-            # hide the +1 needed to settle the previous map's pending action.
-            trusted_base = previous[0]
+        # Before any trusted snapshot, use the oldest eligible pending baseline;
+        # afterwards measure every delta from the trusted snapshot itself.
+        trusted_base = min(baselines, default=lower_bound) if previous is None else previous[0]
         positive_delta = max(0, used - trusted_base)
         state.observed_counts[action_name] = (used, observed_limit)
+        # 先按区间可行性（EDF 覆盖）回收已被旧可信快照吞掉的延迟本地完成记录，
+        # 再按本次真实 HUD 差值 (positive_delta) 逐条结算剩余 pending；两阶段
+        # 都遵守「一次真实计数增长最多对应一条记录」，防止多条未决记录重复认领。
         settled = self._settle_covered_pending(action_name, pending_records, previous)
-        for _key, record in pending_records:
-            if positive_delta <= 0:
-                break
-            if record.get("state") == CollectionActionState.SETTLED.value:
-                continue
-            baseline = record.get("baseline")
-            if isinstance(baseline, (list, tuple)) and baseline:
-                try:
-                    if used <= int(baseline[0]):
-                        continue
-                except (TypeError, ValueError):
-                    continue
-            elif used <= lower_bound:
-                continue
-            self._settle_action_record(record, (used, observed_limit))
-            settled += 1
-            positive_delta -= 1
+        settled += self._settle_pending_by_delta(
+            pending_records,
+            (used, observed_limit),
+            lower_bound=lower_bound,
+            positive_delta=positive_delta,
+        )
         if previous is None or used > previous[0]:
             # Keep the delta opportunity so later snapshots cannot credit it twice.
             for _key, record in pending_records:
@@ -1623,69 +1660,73 @@ class ProgressStore:
             observed=list(observed),
         )
 
+    @staticmethod
+    def _claims_can_fit(claims: list[tuple[int, int]]) -> bool:
+        """Fit each settlement to a distinct consumed unit (earliest deadline first)."""
+        occupied: set[int] = set()
+        for end, start in sorted(claims):
+            unit = next(
+                (value for value in range(max(0, start) + 1, end + 1) if value not in occupied),
+                None,
+            )
+            if unit is None:
+                return False
+            occupied.add(unit)
+        return True
+
+    def _covered_pending_claims(
+        self, action_name: str, record: dict[str, object], previous: tuple[int, int],
+        baseline_used: int,
+    ) -> list[tuple[int, int]]:
+        state = self._require_state()
+        claims = [(previous[0], baseline_used)]
+        history = (*state.action_records.values(), *state.archived_action_records.values())
+        for other in history:
+            outcome = (
+                other.get("previous_state") if other.get("state") == "archived"
+                else other.get("state")
+            )
+            if (
+                other.get("action") != action_name
+                or other.get("daily_key") != state.daily_key
+                or other.get("count_epoch", "") != record.get("count_epoch", "")
+                or outcome != CollectionActionState.SETTLED.value
+            ):
+                continue
+            evidence = other.get("observed")
+            if not (isinstance(evidence, (list, tuple)) and len(evidence) == 2):
+                continue
+            origin = other.get("baseline")
+            try:
+                start = int(origin[0]) if isinstance(origin, (list, tuple)) and origin else 0
+                claims.append((int(evidence[0]), start))
+            except (TypeError, ValueError, IndexError):
+                continue
+        return claims
+
     def _settle_covered_pending(self, action_name, pending_records, previous) -> int:
         """Recover delayed local verdicts using distinct units from an earlier trusted count."""
-        state = self._require_state()
+        if previous is None:
+            return 0
         settled = 0
-        if previous is not None:
-            for _key, record in pending_records:
-                seen = record.get("snapshot_seen")
-                try:
-                    if seen is not None and int(seen) >= previous[0]:
-                        continue
-                except (TypeError, ValueError):
+        for _key, record in pending_records:
+            seen = record.get("snapshot_seen")
+            try:
+                if seen is not None and int(seen) >= previous[0]:
                     continue
-                baseline = record.get("baseline")
-                if not (isinstance(baseline, (list, tuple)) and baseline):
-                    continue
-                try:
-                    baseline_used = int(baseline[0])
-                    if baseline_used >= previous[0]:
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                # Fit each settlement to a distinct consumed unit between its
-                # baseline and observation. Earliest deadlines first preserve
-                # capacity for records with later baselines.
-                claims = [(previous[0], baseline_used)]
-                history = (*state.action_records.values(), *state.archived_action_records.values())
-                for other in history:
-                    outcome = (
-                        other.get("previous_state") if other.get("state") == "archived"
-                        else other.get("state")
-                    )
-                    if (
-                        other.get("action") != action_name
-                        or other.get("daily_key") != state.daily_key
-                        or other.get("count_epoch", "") != record.get("count_epoch", "")
-                        or outcome != CollectionActionState.SETTLED.value
-                    ):
-                        continue
-                    evidence = other.get("observed")
-                    origin = other.get("baseline")
-                    if isinstance(evidence, (list, tuple)) and len(evidence) == 2:
-                        try:
-                            start = (
-                                int(origin[0])
-                                if isinstance(origin, (list, tuple)) and origin else 0
-                            )
-                            claims.append((int(evidence[0]), start))
-                        except (TypeError, ValueError, IndexError):
-                            continue
-                occupied = set()
-                for end, start in sorted(claims):
-                    unit = next(
-                        (value for value in range(max(0, start) + 1, end + 1)
-                         if value not in occupied),
-                        None,
-                    )
-                    if unit is None:
-                        break
-                    occupied.add(unit)
-                if len(occupied) != len(claims):
-                    continue
-                self._settle_action_record(record, previous)
-                settled += 1
+            except (TypeError, ValueError):
+                continue
+            baseline_used = self._record_baseline_used(record)
+            if baseline_used is None or baseline_used >= previous[0]:
+                continue
+            # 将当前记录与当日同周期已结算记录的 [baseline+1, observed] 区间一起
+            # 做 EDF 可行性匹配，只有能为每条记录分配互不重叠的真实消耗计数单元时才放行，
+            # 避免单次 HUD 增长被两条未决记录重复认领。
+            claims = self._covered_pending_claims(action_name, record, previous, baseline_used)
+            if not self._claims_can_fit(claims):
+                continue
+            self._settle_action_record(record, previous)
+            settled += 1
         return settled
 
     def pending_count(self, action: str | None = None) -> int:
@@ -1863,6 +1904,11 @@ class ProgressStore:
         return changed
 
     def mark_depleted_today(self, requirements: dict[str, int] | None = None) -> None:
+        """Record that daily collection budget could not satisfy required casts.
+
+        @param requirements Action -> required cast count; None marks an unexplained stop.
+        @returns None.
+        """
         state = self._require_state()
         if not requirements:
             state.depleted_requirements = None
@@ -1904,12 +1950,6 @@ class ProgressStore:
     def favorite_card_complete(self, shop_id: str) -> bool:
         return shop_id in self._require_state().completed_favorite_cards
 
-    def mark_cooking_complete(self) -> None:
-        state = self._require_state()
-        state.cooking_week = state.weekly_key
-        state.cooking_recipes = list(DEFAULT_RECIPES)
-        self.save()
-
     def mark_cooking_recipe_complete(self, recipe: str) -> bool:
         recipe = str(recipe)
         if recipe not in DEFAULT_RECIPES:
@@ -1930,6 +1970,11 @@ class ProgressStore:
         return str(recipe) in self._require_state().completed_cooking_recipes
 
     def should_rebuild_favorites(self, every_run: bool = False) -> bool:
+        """Check whether shop favorite cartridges need to be rebuilt.
+
+        @param every_run Force rebuilding regardless of weekly completion state.
+        @returns True when forced, week rolled over, or favorite set is incomplete.
+        """
         state = self._require_state()
         return (
             every_run
@@ -1942,6 +1987,12 @@ class ProgressStore:
         every_run: bool = False,
         recipes: list[str] | tuple[str, ...] | None = None,
     ) -> bool:
+        """Check whether any selected cooking recipe still needs to run this week.
+
+        @param every_run Force cooking even when recipes are already recorded complete.
+        @param recipes Recipe names to inspect; None uses DEFAULT_RECIPES.
+        @returns True if at least one selected recipe should be cooked.
+        """
         state = self._require_state()
         selected = tuple(DEFAULT_RECIPES if recipes is None else recipes)
         if not selected:

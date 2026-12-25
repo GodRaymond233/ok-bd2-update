@@ -5,7 +5,7 @@ from src.tasks.map_trade.collection_selection import (
     COLLECTION_CARD_NAMES,
     resolve_collection_cards,
 )
-from src.tasks.map_trade.collector import Collector
+from src.tasks.map_trade.collector import CARD_RETRY_DEFAULT, Collector
 from src.tasks.map_trade.collector_constants import BATTLE_ACTIONS, SUPPRESS_ACTION
 from src.tasks.map_trade.navigator import Navigator
 from src.tasks.map_trade.progress import ProgressStore
@@ -24,61 +24,6 @@ class MapCollectionTask(MapAutomationTaskBase):
     ocr_threshold_key = MAP_OCR_THRESHOLD_KEY
     task_log_name = "跑图"
     diagnostic_prefix = "map_collection"
-    status_keys = [
-        "启用",
-        "状态",
-        "当前阶段",
-        "导航状态",
-        "主页小屋按钮",
-        "主页亮度",
-        "主页抽抽乐 OCR",
-        "目标卡带",
-        "剧情角标",
-        "卡带滚轮",
-        "卡带吸取状态",
-        "卡带压制状态",
-        "卡带完成度",
-        "箱庭确认信号",
-        "箱庭技能组状态",
-        "箱庭技能组切换",
-        "箱庭进一步确认",
-        "箱庭复合确认",
-        "箱庭稳定确认",
-        "箱庭交互按钮",
-        "箱庭地图传送阵候选",
-        "箱庭地图传送阵模板",
-        "传送阵地图传送阵候选",
-        "传送阵地图传送阵点击中心",
-        "传送阵地图返回按钮",
-        "采集进度",
-        "采集未完成卡带",
-        "未找到的活动卡带",
-        "区域地图",
-        "探查倒计时",
-        "探查图标",
-        "吸收图标",
-        "召集图标",
-        "压制图标",
-        "吸取次数",
-        "召集次数",
-        "压制次数",
-        "吸收状态",
-        "召集状态",
-        "压制状态",
-        "每日技能进度",
-        "次数周期核验",
-        "跑图完成范围",
-        "跑图周期",
-        "完成",
-        "失败",
-        "需要你处理",
-        "失败原因",
-        "跳过",
-        "Log",
-        "Warning",
-        "Error",
-    ]
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "每周跑图"
@@ -100,7 +45,7 @@ class MapCollectionTask(MapAutomationTaskBase):
                 MAP_VISION_THRESHOLD_KEY: 0.72,
                 MAP_OCR_THRESHOLD_KEY: 0.20,
                 "加载页面等待秒数": 45.0,
-                "卡带单步重试次数": 2,
+                "卡带单步重试次数": CARD_RETRY_DEFAULT,
                 "自定义采集关卡": False,
                 "采集关卡": list(COLLECTION_CARD_NAMES),
                 "单章模式": False,

@@ -46,6 +46,7 @@ from src.compat.voice_patch import (
     set_voice_patch_mode,
     uninstall_voice_patch,
 )
+from src.ui.widgets import Hairline as _Hairline
 
 MODE_CHOICES = (
     (
@@ -150,17 +151,6 @@ class _TintedBanner(QFrame):
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10.0, 10.0)
 
 
-class _Hairline(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(1)
-        theme.changed.connect(self.update)
-
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), theme.color("separator"))
-
-
 class _SwitchRow(QWidget):
     """Clickable row pairing a title/description with a native Switch."""
 
@@ -222,6 +212,10 @@ class _ElidedPathLabel(Label):
 
 
 class VoicePatchDialog(QDialog):
+    """Modal dialog for inspecting, installing, configuring, and removing the 002 voice patch.
+
+    @param parent Optional parent window.
+    """
     OWNER = "002 语音补丁管理"
     DIALOG_WIDTH = 596
 
@@ -240,7 +234,26 @@ class VoicePatchDialog(QDialog):
             Path(og.config.get("config_folder", "configs")) / "voice_patch_manifest.json"
         )
 
-        # ── Header ──────────────────────────────────────────────────────────
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 16)
+        layout.setSpacing(11)
+        layout.addWidget(self._build_header())
+        layout.addWidget(self._build_alert_banner())
+        layout.addWidget(self._build_env_card())
+        layout.addLayout(self._build_mode_section())
+        layout.addWidget(self._build_staged_card())
+        layout.addWidget(self._build_consent_card())
+        layout.addWidget(self._build_restore_card())
+        layout.addWidget(_Hairline(self))
+        layout.addWidget(self._build_status_bar())
+        layout.addLayout(self._build_footer())
+
+        self._connect_signals()
+        theme.install(self)
+        theme.changed.connect(self._on_theme_changed)
+        self.refresh()
+
+    def _build_header(self) -> QWidget:
         self.state_pill = Pill("检测中", "neutral", self)
         title_line = QHBoxLayout()
         title_line.setContentsMargins(0, 0, 0, 0)
@@ -274,8 +287,9 @@ class VoicePatchDialog(QDialog):
         header.addWidget(self.open_log, 0, Qt.AlignmentFlag.AlignTop)
         header.addWidget(self.open_folder, 0, Qt.AlignmentFlag.AlignTop)
         header.addWidget(self.refresh_button, 0, Qt.AlignmentFlag.AlignTop)
+        return header_box
 
-        # ── Contextual Alert Banner (hidden when clean/normal) ──────────────
+    def _build_alert_banner(self) -> _TintedBanner:
         self.alert_banner = _TintedBanner("warning", self)
         self.conflict_row = _SwitchRow(
             "安装前自动停用旧版语音插件",
@@ -286,8 +300,9 @@ class VoicePatchDialog(QDialog):
         self.conflict_row.hide()
         self.alert_banner.body_layout().addWidget(self.conflict_row)
         self.alert_banner.hide()
+        return self.alert_banner
 
-        # ── Environment Summary Card ────────────────────────────────────────
+    def _build_env_card(self) -> Card:
         self.env_card = Card(self, look="inset")
         self.env_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         env_col = QVBoxLayout(self.env_card)
@@ -339,8 +354,9 @@ class VoicePatchDialog(QDialog):
         env_col.addWidget(self.log_row_box)
         self.log_sep.hide()
         self.log_row_box.hide()
+        return self.env_card
 
-        # ── Voice Mode Option Cards ─────────────────────────────────────────
+    def _build_mode_section(self) -> QVBoxLayout:
         mode_head = QHBoxLayout()
         mode_head.setContentsMargins(0, 0, 0, 0)
         mode_head.setSpacing(8)
@@ -377,8 +393,9 @@ class VoicePatchDialog(QDialog):
         mode_section.addLayout(mode_head)
         mode_section.addWidget(self.mode_group)
         mode_section.addWidget(self.va_card)
+        return mode_section
 
-        # ── Staged Offline Import Strip (hidden until files imported) ───────
+    def _build_staged_card(self) -> Card:
         self.staged_card = Card(self, look="inset")
         self.staged_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         staged_row = QHBoxLayout(self.staged_card)
@@ -393,8 +410,9 @@ class VoicePatchDialog(QDialog):
         staged_row.addStretch(1)
         staged_row.addWidget(self.clear_local)
         self.staged_card.hide()
+        return self.staged_card
 
-        # ── Risk Consent Card / Uninstall Maintenance Card ──────────────────
+    def _build_consent_card(self) -> Card:
         self.consent_card = Card(self, look="inset")
         self.consent_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         consent_col = QVBoxLayout(self.consent_card)
@@ -418,7 +436,9 @@ class VoicePatchDialog(QDialog):
         consent_col.addWidget(self.consent_note)
         consent_col.addWidget(self.consent_sep)
         consent_col.addWidget(self.consent_row)
+        return self.consent_card
 
+    def _build_restore_card(self) -> Card:
         self.restore_card = Card(self, look="inset")
         self.restore_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         restore_col = QVBoxLayout(self.restore_card)
@@ -434,8 +454,9 @@ class VoicePatchDialog(QDialog):
         self.restore_cfg = self.restore_row.switch
         restore_col.addWidget(self.restore_row)
         self.restore_card.hide()
+        return self.restore_card
 
-        # ── Live Progress / Quiet Status Strip ──────────────────────────────
+    def _build_status_bar(self) -> QWidget:
         self.status_bar = QWidget(self)
         self.status_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         status_row = QHBoxLayout(self.status_bar)
@@ -451,8 +472,9 @@ class VoicePatchDialog(QDialog):
         status_row.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignVCenter)
         status_row.addWidget(self.status, 1, Qt.AlignmentFlag.AlignVCenter)
         status_row.addWidget(self.cancel_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        return self.status_bar
 
-        # ── Single Balanced Footer Action Bar ───────────────────────────────
+    def _build_footer(self) -> QHBoxLayout:
         self.uninstall = Button("卸载补丁", "trash", "danger", parent=self)
         self.uninstall.hide()
         self.import_button = Button("导入本地包", "file", "secondary", parent=self)
@@ -469,23 +491,9 @@ class VoicePatchDialog(QDialog):
         footer.addStretch(1)
         footer.addWidget(self.install_local)
         footer.addWidget(self.download)
+        return footer
 
-        # ── Assemble Dialog ─────────────────────────────────────────────────
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 16)
-        layout.setSpacing(11)
-        layout.addWidget(header_box)
-        layout.addWidget(self.alert_banner)
-        layout.addWidget(self.env_card)
-        layout.addLayout(mode_section)
-        layout.addWidget(self.staged_card)
-        layout.addWidget(self.consent_card)
-        layout.addWidget(self.restore_card)
-        layout.addWidget(_Hairline(self))
-        layout.addWidget(self.status_bar)
-        layout.addLayout(footer)
-
-        # ── Signals ─────────────────────────────────────────────────────────
+    def _connect_signals(self) -> None:
         self.consent.toggled.connect(self.update_actions)
         self.restore_va_names.toggled.connect(self._on_va_names_toggled)
         self.download.clicked.connect(lambda: self.install(False))
@@ -499,10 +507,6 @@ class VoicePatchDialog(QDialog):
         self.open_folder.clicked.connect(self._open_game_folder)
         self.refresh_button.clicked.connect(self.refresh)
         self.cancel_button.clicked.connect(self.cancel_work)
-
-        theme.install(self)
-        theme.changed.connect(self._on_theme_changed)
-        self.refresh()
 
     def _meta_item(self, title: str, dot: StatusDot, value_label: Label) -> QWidget:
         box = QWidget(self.env_card)
@@ -613,7 +617,6 @@ class VoicePatchDialog(QDialog):
                 self.keepalive_dot.set_tone("neutral" if not state.installed else "warning")
                 self.keepalive_value.setText("安装时自动开启" if not state.installed else "未开启")
 
-            # Header pill & contextual alert banner
             alerts = []
             banner_tone = "warning"
             if state.blocked:
@@ -689,7 +692,6 @@ class VoicePatchDialog(QDialog):
         clean = bool(state is not None and state.framework == "未安装")
         consent = self.consent.isChecked()
 
-        # Staged offline import pills
         has_local = bool(self.local_files)
         has_plugin = PLUGIN in self.local_files
         has_base = BASE_HASHES.keys() <= self.local_files.keys()
@@ -712,7 +714,6 @@ class VoicePatchDialog(QDialog):
             else "操作前请先关闭 002 客户端（001 可保持运行）"
         )
 
-        # Save settings button only when installed
         settings_dirty = installed and (
             self._selected_mode != state.mode
             or self._selected_va_names != bool(state.restore_va_names)
@@ -731,11 +732,9 @@ class VoicePatchDialog(QDialog):
             else "当前非「原版语音」模式，插件会自动忽略此项（避免声优归属错位）"
         )
 
-        # Maintenance row only when manifest tracks files
         self.restore_card.setVisible(self._has_manifest)
         self.restore_cfg.setEnabled(not busy)
 
-        # Footer action hierarchy
         self.uninstall.setVisible(self._has_manifest)
         self.uninstall.setEnabled(not busy and ready and self._has_manifest)
         self.import_button.setEnabled(not busy)

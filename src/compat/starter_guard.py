@@ -13,7 +13,7 @@ from ok import Logger, og
 from ok.core.events import EventSignal
 
 from src.compat.starter_update import StarterObservation, StarterObserver
-from src.game_path import get_launcher_exe_names
+from src.game_path import get_launcher_exe_names, parse_csv_exe_names, read_env_str
 
 logger = Logger.get_logger(__name__)
 
@@ -48,15 +48,8 @@ class StarterWindow:
     hwnd: int = 0
 
 
-def reset_starter_guard_state() -> None:
-    _GUARD_STATE["preflight_notified"] = False
-    _GUARD_STATE["last_wizard_notify_at"] = 0.0
-
-
 def get_setup_exe_names(env: dict[str, str] | None = None) -> list[str]:
-    value = _env(env, ENV_SETUP_EXE, DEFAULT_SETUP_EXE)
-    names = [_clean_exe_name(part) for part in value.split(",")]
-    return [name for name in names if name]
+    return parse_csv_exe_names(read_env_str(env, ENV_SETUP_EXE, DEFAULT_SETUP_EXE))
 
 
 def get_watcher_exe_names(env: dict[str, str] | None = None) -> set[str]:
@@ -66,7 +59,7 @@ def get_watcher_exe_names(env: dict[str, str] | None = None) -> set[str]:
 
 
 def get_wizard_grace_seconds(env: dict[str, str] | None = None) -> float:
-    raw = _env(env, ENV_WIZARD_GRACE_SECONDS, str(DEFAULT_WIZARD_GRACE_SECONDS))
+    raw = read_env_str(env, ENV_WIZARD_GRACE_SECONDS, str(DEFAULT_WIZARD_GRACE_SECONDS))
     try:
         return max(1.0, float(raw))
     except ValueError:
@@ -93,9 +86,11 @@ def starter_preflight_warning(env: dict[str, str] | None = None) -> str | None:
 
 
 def enable_starter_launch_guard() -> None:
-    """Keep game startup pending while the official launcher is updating.
+    """Patch ``StartController`` to keep startup pending while the launcher updates.
 
-    The desktop service reports the waiting state through ``starter_wait_status``.
+    The native client observes waiting status updates through ``starter_wait_status``.
+
+    @returns None.
     """
     start_controller = import_module("ok.core.start_controller")
     if os.name == "nt":
@@ -103,7 +98,7 @@ def enable_starter_launch_guard() -> None:
         try:
             import_module("ok.rotypes.roapi")
         except Exception as exc:
-            logger.warning(f"starter WinRT unavailable, will try PrintWindow: {exc}")
+            logger.warning(f"starter WinRT unavailable, will fall back to BitBlt: {exc}")
     _patch_stable_wait(start_controller)
     _patch_execute_preflight(start_controller)
     _patch_start_cancellation(start_controller)
@@ -517,11 +512,3 @@ def _enumerate_visible_windows(allowed_exe_names: set[str]) -> list[StarterWindo
 
     win32gui.EnumWindows(enum_callback, None)
     return windows
-
-
-def _env(env: dict[str, str] | None, key: str, default: str) -> str:
-    return (env if env is not None else os.environ).get(key, default).strip()
-
-
-def _clean_exe_name(value: object) -> str:
-    return str(value or "").strip().strip("\"'")

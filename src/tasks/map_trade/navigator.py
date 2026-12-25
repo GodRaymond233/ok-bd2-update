@@ -5,11 +5,13 @@ from time import monotonic
 import numpy as np
 from ok.task.exceptions import FinishedException, TaskDisabledException
 
+from src.interaction.BD2Interaction import retry_unsent_step
 from src.tasks.map_trade.card_status import CardStatusDetector
 from src.tasks.map_trade.models import (
     COLLECTION_TRANSIT_MAP_TITLES,
     REGISTERED_COLLECTION_CARDS,
     MapPageMode,
+    NavigationResult,
     ScreenState,
     TeleportScope,
 )
@@ -18,47 +20,25 @@ from src.tasks.map_trade.navigator_constants import (
     BARGAIN_CONFIRM_POINT,
     BARGAIN_POINT,
     CHAPTER_HOME_POINT,
+    CHAPTER_HOME_TEMPLATES,
     CLASSIFY_CARD_MENU_TITLE_RELATIVE_ROI,
     CLASSIFY_COOKING_MATERIALS_RELATIVE_ROI,
     CLASSIFY_COOKING_TITLE_RELATIVE_ROI,
     CLASSIFY_LOADING_RELATIVE_ROI,
     CLASSIFY_SHOP_TABS_RELATIVE_ROI,
     CLASSIFY_SHOP_TITLE_RELATIVE_ROI,
-    DISCOUNT_SHOP_CLOSE_DIALOG_REGION,
-    DISCOUNT_SHOP_CLOSE_KEYWORDS,
-    DISCOUNT_SHOP_CLOSE_POINT,
-    DISCOUNT_SHOP_CLOSE_TIMEOUT,
     FIELD_EXTRA_KEYCAP_TEMPLATES,
     FIELD_KEYCAP_TEMPLATES,
-    FIRST_CARD_CONFIRM_REGION,
-    FIRST_CARD_INSERT_REGION,
-    FIRST_CARD_SKIP_TEMPLATE,
     GAME_DISCONNECT_DIALOG_RELATIVE_ROI,
     GAME_DISCONNECT_KEYWORD_GROUPS,
     GAME_TITLE_BRAND_KEYWORDS,
     GAME_TITLE_SCREEN_RELATIVE_ROI,
     GAME_TITLE_STATUS_KEYWORDS,
     LOADING_TEMPLATE,
-    MERCHANT_CLICK_LOCATION_FAILURE_MESSAGE,
     MERCHANT_CLICK_LOCATION_TEMPLATE,
-    PROBE_QUICK_SWITCH_SCROLL_AMOUNT,
-    PROBE_QUICK_SWITCH_SCROLL_COUNT,
-    PROBE_QUICK_SWITCH_SCROLL_INTERVAL_SECONDS,
-    PROBE_QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
     PROBE_QUICK_SWITCH_SCROLL_STEPS,
-    PROBE_STORY_BADGE_CONFIRM_SECONDS,
     Q_SP6_BARGAIN_CLICK_DELAY,
-    Q_SP6_BARGAIN_OCR_TIMEOUT,
-    Q_SP6_BARGAIN_RECHECK_DELAY,
-    Q_SP6_SHOP_PRIORITY_TIMEOUT,
-    Q_SP6_STORY_NUMBER,
-    QUICK_SWITCH_SCROLL_INTERVAL,
-    QUICK_SWITCH_SCROLL_RESET_AMOUNT,
-    QUICK_SWITCH_SCROLL_RESET_COUNT,
-    QUICK_SWITCH_SCROLL_SETTLE_SECONDS,
-    QUICK_SWITCH_SCROLL_UP_AMOUNT,
-    QUICK_SWITCH_SCROLL_UP_COUNT,
-    QUICK_SWITCH_TEMPLATE,
+    QUICK_SWITCH_BACK_TEMPLATE,
     RETURN_HOME_TIMEOUT,
     SANDBOX_LARGE_MAP_FOOTER_OCR_RELATIVE_ROI,
     SANDBOX_LARGE_MAP_LEFT_TEMPLATE,
@@ -66,32 +46,23 @@ from src.tasks.map_trade.navigator_constants import (
     SANDBOX_NAVIGATION_PAGE_KEYWORDS,
     SANDBOX_SKILL_GROUP_PIXEL_SCORE,
     SANDBOX_SKILL_GROUP_TEMPLATE_SCORE,
-    SANDBOX_SKILL_SELECTED_YELLOW_MIN_RATIO,
     SANDBOX_SKILL_SLOT_1_CENTER_ROI,
-    SANDBOX_SKILL_SLOT_1_REFERENCE_CENTER,
-    SANDBOX_SKILL_SLOT_1_RELATIVE_POINT,
     SANDBOX_SKILL_SLOT_1_SELECTED_TEMPLATE,
     SANDBOX_SKILL_SLOT_1_UNSELECTED_TEMPLATE,
     SANDBOX_SKILL_SLOT_2_CENTER_ROI,
     SANDBOX_SKILL_SLOT_2_SELECTED_TEMPLATE,
     SANDBOX_SKILL_SLOT_2_UNSELECTED_TEMPLATE,
     SANDBOX_SKILL_STATE_TEMPLATES,
-    SANDBOX_SKILL_UNSELECTED_YELLOW_MAX_RATIO,
-    SANDBOX_TELEPORT_SKILL_TEMPLATE,
     SANDBOX_TEMPLATES,
+    SHOP_CLOSE_CLICK_INTERVAL,
+    SHOP_CLOSE_CLICK_RETRIES,
     SHOP_PAGE_OCR_KEYWORDS,
-    STORY_BADGE_CANDIDATE_ZNCC_SCORE,
     STORY_BADGE_ENCODED_MIN_MARGIN,
     STORY_BADGE_ENCODED_PIXEL_SCORE,
     STORY_BADGE_ENCODED_TEMPLATE_SCORE,
     STORY_BADGE_ENCODED_ZNCC_SCORE,
     STORY_BADGE_MIN_MARGIN,
-    STORY_BADGE_OCR_MIN_CONFIDENCE,
-    STORY_BADGE_PIXEL_SCORE,
-    STORY_BADGE_SPECS,
     STORY_BADGE_TEMPLATE_SCORE,
-    STORY_SANDBOX_STABLE_HITS,
-    STORY_SANDBOX_SWITCH_WINDOW,
     TELEPORT_MAP_BACKWARD_TEMPLATE,
     TELEPORT_MAP_DIRECT_HEADER_TEMPLATES,
     TELEPORT_MAP_FORWARD_TEMPLATE,
@@ -112,69 +83,36 @@ from src.tasks.map_trade.navigator_story import StoryCardNavigationMixin
 from src.tasks.map_trade.navigator_trade import TradeNavigationMixin
 from src.tasks.map_trade.vision import Vision, normalize_text
 from src.utils.home_confirmation import HOME_DIMMED_P95_THRESHOLD_DEFAULT, read_home_signals
+from src.utils.ocr_utils import ocr_box_pixel_center
+from src.utils.user_action_hint import report_user_action
 
 __all__ = [
     "BARGAIN_CONFIRM_POINT",
     "BARGAIN_POINT",
-    "CHAPTER_HOME_POINT",
-    "DISCOUNT_SHOP_CLOSE_DIALOG_REGION",
-    "DISCOUNT_SHOP_CLOSE_KEYWORDS",
-    "DISCOUNT_SHOP_CLOSE_POINT",
-    "DISCOUNT_SHOP_CLOSE_TIMEOUT",
-    "FIRST_CARD_CONFIRM_REGION",
-    "FIRST_CARD_INSERT_REGION",
-    "FIRST_CARD_SKIP_TEMPLATE",
     "LocatedStoryCard",
-    "MERCHANT_CLICK_LOCATION_FAILURE_MESSAGE",
     "MERCHANT_CLICK_LOCATION_TEMPLATE",
-    "PROBE_QUICK_SWITCH_SCROLL_AMOUNT",
-    "PROBE_QUICK_SWITCH_SCROLL_COUNT",
-    "PROBE_QUICK_SWITCH_SCROLL_INTERVAL_SECONDS",
-    "PROBE_QUICK_SWITCH_SCROLL_SETTLE_SECONDS",
     "PROBE_QUICK_SWITCH_SCROLL_STEPS",
-    "PROBE_STORY_BADGE_CONFIRM_SECONDS",
     "ProbedStoryCard",
-    "QUICK_SWITCH_SCROLL_INTERVAL",
-    "QUICK_SWITCH_SCROLL_RESET_AMOUNT",
-    "QUICK_SWITCH_SCROLL_RESET_COUNT",
-    "QUICK_SWITCH_SCROLL_SETTLE_SECONDS",
-    "QUICK_SWITCH_SCROLL_UP_AMOUNT",
-    "QUICK_SWITCH_SCROLL_UP_COUNT",
-    "QUICK_SWITCH_TEMPLATE",
     "Q_SP6_BARGAIN_CLICK_DELAY",
-    "Q_SP6_BARGAIN_OCR_TIMEOUT",
-    "Q_SP6_BARGAIN_RECHECK_DELAY",
-    "Q_SP6_SHOP_PRIORITY_TIMEOUT",
-    "Q_SP6_STORY_NUMBER",
-    "RETURN_HOME_TIMEOUT",
     "SANDBOX_SKILL_GROUP_PIXEL_SCORE",
     "SANDBOX_SKILL_GROUP_TEMPLATE_SCORE",
-    "SANDBOX_SKILL_SELECTED_YELLOW_MIN_RATIO",
     "SANDBOX_SKILL_SLOT_1_CENTER_ROI",
-    "SANDBOX_SKILL_SLOT_1_REFERENCE_CENTER",
-    "SANDBOX_SKILL_SLOT_1_RELATIVE_POINT",
     "SANDBOX_SKILL_SLOT_1_SELECTED_TEMPLATE",
     "SANDBOX_SKILL_SLOT_1_UNSELECTED_TEMPLATE",
     "SANDBOX_SKILL_SLOT_2_CENTER_ROI",
     "SANDBOX_SKILL_SLOT_2_SELECTED_TEMPLATE",
     "SANDBOX_SKILL_SLOT_2_UNSELECTED_TEMPLATE",
     "SANDBOX_SKILL_STATE_TEMPLATES",
-    "SANDBOX_SKILL_UNSELECTED_YELLOW_MAX_RATIO",
-    "SANDBOX_TELEPORT_SKILL_TEMPLATE",
-    "STORY_BADGE_CANDIDATE_ZNCC_SCORE",
     "STORY_BADGE_ENCODED_MIN_MARGIN",
     "STORY_BADGE_ENCODED_PIXEL_SCORE",
     "STORY_BADGE_ENCODED_TEMPLATE_SCORE",
     "STORY_BADGE_ENCODED_ZNCC_SCORE",
     "STORY_BADGE_MIN_MARGIN",
-    "STORY_BADGE_OCR_MIN_CONFIDENCE",
-    "STORY_BADGE_PIXEL_SCORE",
-    "STORY_BADGE_SPECS",
     "STORY_BADGE_TEMPLATE_SCORE",
-    "STORY_SANDBOX_STABLE_HITS",
-    "STORY_SANDBOX_SWITCH_WINDOW",
     "StoryBadgeCandidate",
     "StoryBadgeDetection",
+    "TELEPORT_MAP_BACKWARD_TEMPLATE",
+    "TELEPORT_MAP_FORWARD_TEMPLATE",
     "TELEPORT_MAP_RETURN_RELATIVE_POINT",
     "TELEPORT_MAP_TITLE_OCR_RELATIVE_ROI",
 ]
@@ -298,19 +236,13 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
                 self._known_story_map_title_in_text(normalized_header)
                 or normalized_header.startswith(("战斗", "安全"))
             )
-            try:
-                footer_text = self.vision.simplify(
-                    self.vision.ocr_text(
-                        frame,
-                        "箱庭大地图底部控件",
-                        relative_roi=SANDBOX_LARGE_MAP_FOOTER_OCR_RELATIVE_ROI,
-                    )
+            footer_text = self.vision.simplify(
+                self.vision.ocr_text(
+                    frame,
+                    "箱庭大地图底部控件",
+                    relative_roi=SANDBOX_LARGE_MAP_FOOTER_OCR_RELATIVE_ROI,
                 )
-            except (TaskDisabledException, FinishedException):
-                raise
-            except Exception as exc:
-                self._status("箱庭大地图底部控件 OCR错误", str(exc))
-                footer_text = ""
+            )
             normalized_footer = normalize_text(footer_text)
             keyword_hits = sum(
                 normalize_text(keyword) in normalized_footer
@@ -356,8 +288,14 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         )
 
     def classify(self, frame=None) -> ScreenState:
-        """Classify shared map states without trade- or PVP-specific templates."""
+        """Classify shared map states without trade- or PVP-specific templates.
 
+        @param frame Optional image frame; captures a fresh frame when None.
+        @returns Detected ScreenState for shared navigation contexts.
+        """
+
+        # 确认信号隔离边界：剧情卡带箱庭、跑商商人场景与 PVP 箱庭相互独立；
+        # 商人模板严禁进入通用 classify，避免跑商交互菜单污染剧情箱庭或通用导航判断。
         started = monotonic()
         state = self._classify_frame(frame)
         self._status("界面分类耗时", f"{monotonic() - started:.3f}s")
@@ -372,30 +310,30 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         ):
             return ScreenState.LOADING
         sandbox_signals = []
-        sandbox_confirmed = False
+        is_sandbox_confirmed = False
         for spec in SANDBOX_TEMPLATES:
             result = self.vision.match(frame, spec)
             passed = self.vision.passes(result, spec)
-            sandbox_confirmed = sandbox_confirmed or passed
+            is_sandbox_confirmed = is_sandbox_confirmed or passed
             sandbox_signals.append(
                 f"{spec.name}={'pass' if passed else 'miss'}"
                 f"(m={result.score:.3f},p={result.pixel_score:.3f},"
                 f"z={result.zncc_score:.3f})"
             )
-        if not sandbox_confirmed:
-            sandbox_confirmed = all(
+        if not is_sandbox_confirmed:
+            is_sandbox_confirmed = all(
                 self.vision.passes(self.vision.match(frame, spec), spec)
                 for spec in FIELD_KEYCAP_TEMPLATES
             )
-            sandbox_signals.append(f"按键CH={'pass' if sandbox_confirmed else 'miss'}")
-        if not sandbox_confirmed:
-            sandbox_confirmed = all(
+            sandbox_signals.append(f"按键CH={'pass' if is_sandbox_confirmed else 'miss'}")
+        if not is_sandbox_confirmed:
+            is_sandbox_confirmed = all(
                 self.vision.passes(self.vision.match(frame, spec), spec)
                 for spec in FIELD_EXTRA_KEYCAP_TEMPLATES
             )
-            sandbox_signals.append(f"按键MQ={'pass' if sandbox_confirmed else 'miss'}")
+            sandbox_signals.append(f"按键MQ={'pass' if is_sandbox_confirmed else 'miss'}")
         self._status("箱庭确认信号", "; ".join(sandbox_signals))
-        if sandbox_confirmed:
+        if is_sandbox_confirmed:
             return ScreenState.SANDBOX
 
         loading_text = normalize_text(
@@ -453,8 +391,14 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         return ScreenState.UNKNOWN
 
     def classify_trade(self, frame=None) -> ScreenState:
-        """Classify trade-only merchant context before falling back to shared states."""
+        """Classify trade-only merchant context before falling back to shared states.
 
+        @param frame Optional image frame; captures a fresh frame when None.
+        @returns MERCHANT_DIALOG for trade merchant menus, otherwise the shared ScreenState.
+        """
+
+        # 跑商专用入口：只在此显式流程中识别商人交互菜单与技能卡，
+        # 未命中后再回落到通用 classify，严禁反向把商人信号放进共享分类器。
         started = monotonic()
         state = self._classify_trade_frame(frame)
         self._status("跑商界面分类耗时", f"{monotonic() - started:.3f}s")
@@ -508,6 +452,12 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
         )
 
     def wait_state(self, wanted: set[ScreenState], timeout: float) -> ScreenState:
+        """Poll ``classify`` until one of ``wanted`` screen states appears or timeout expires.
+
+        @param wanted Acceptable ScreenState values.
+        @param timeout Maximum wait duration in seconds.
+        @returns First matched ScreenState, or the last observed state on timeout.
+        """
         end_at = monotonic() + max(0.0, timeout)
         last = ScreenState.UNKNOWN
         while monotonic() <= end_at:
@@ -518,21 +468,157 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
             self.task.sleep(0.5)
         return last
 
-    def wait_trade_state(self, wanted: set[ScreenState], timeout: float) -> ScreenState:
-        """Wait for a running-trade state; merchant templates stay scoped here."""
-
-        end_at = monotonic() + max(0.0, timeout)
-        last = ScreenState.UNKNOWN
-        while monotonic() <= end_at:
-            last = self.classify_trade()
-            self._status("跑商导航状态", last.value)
-            if last in wanted:
-                return last
-            self.task.sleep(0.5)
-        return last
-
     def _loading_timeout(self) -> float:
         return max(10.0, float(self.task.config.get("加载页面等待秒数", 45.0)))
+
+    def _click_chapter_home_button(self, after_sleep: float = 0.0) -> bool:
+        """Click the chapter home button, template-first with a calibrated fallback."""
+
+        return retry_unsent_step(self.task, self._click_chapter_home_button_once, after_sleep)
+
+    def _click_chapter_home_button_once(self, after_sleep: float = 0.0) -> bool:
+
+        for attempt in range(1, SHOP_CLOSE_CLICK_RETRIES + 1):
+            frame = self.vision.capture()
+            for spec in CHAPTER_HOME_TEMPLATES:
+                result = self.vision.match(frame, spec)
+                passed = self.vision.passes(result, spec)
+                self._status(
+                    spec.name,
+                    (
+                        f"{'pass' if passed else 'miss'}; "
+                        f"match={result.score:.3f}; pixel={result.pixel_score:.3f}; "
+                        f"zncc={result.zncc_score:.3f}"
+                    ),
+                )
+                if passed:
+                    self._status(
+                        "箱庭主页按钮",
+                        f"center=({result.center[0]},{result.center[1]})",
+                    )
+                    self.vision.click_client(
+                        result.center,
+                        frame.shape,
+                        after_sleep=after_sleep,
+                    )
+                    return True
+            if attempt < SHOP_CLOSE_CLICK_RETRIES:
+                self.task.sleep(SHOP_CLOSE_CLICK_INTERVAL)
+        state = self.classify(frame)
+        if state == ScreenState.HOME:
+            return True
+        if state != ScreenState.SANDBOX:
+            self._status("箱庭主页按钮", "当前帧未确认箱庭，等待重新定位")
+            return False
+        self._status("箱庭主页按钮", "当前帧已确认箱庭，使用标定主页按钮")
+        self.task.operate_click(*CHAPTER_HOME_POINT, after_sleep=after_sleep)
+        return True
+
+    def return_home(self) -> NavigationResult:
+        """Navigate safely back to HOME from supported shared screens.
+
+        @returns NavigationResult indicating whether HOME was confirmed.
+        """
+        battle_recovered = False
+        state = self.classify()
+        if state == ScreenState.HOME:
+            return NavigationResult(True, state)
+        if state == ScreenState.CARD_MENU:
+            if not self._wait_for_quick_switch_page():
+                return NavigationResult(False, state, "返回前未确认快速切换卡带页面")
+            frame = self.vision.capture()
+            back = self.vision.match(frame, QUICK_SWITCH_BACK_TEMPLATE)
+            if not self.vision.passes(back, QUICK_SWITCH_BACK_TEMPLATE):
+                return NavigationResult(False, state, "快速切换卡带页返回按钮未识别")
+            self._status("快速切换页返回按钮", f"center={back.center}; match={back.score:.3f}")
+            self.vision.click_client(back.center, frame.shape, after_sleep=0.5)
+            state = self.wait_state({ScreenState.HOME, ScreenState.SANDBOX}, RETURN_HOME_TIMEOUT)
+            if state == ScreenState.HOME:
+                return NavigationResult(True, state)
+            if state != ScreenState.SANDBOX:
+                return NavigationResult(False, state, "退出快速切换卡带页后未确认箱庭或主页")
+        if state == ScreenState.SHOP:
+            return self._return_home_from_discount_shop()
+        if state in {ScreenState.AREA_MAP, ScreenState.SANDBOX_MAP}:
+            expected_modes = (
+                {
+                    MapPageMode.DIRECT_TELEPORT,
+                    MapPageMode.GENERATE_TELEPORT,
+                }
+                if state == ScreenState.AREA_MAP
+                else {MapPageMode.SANDBOX_LARGE_MAP}
+            )
+            closed = self._close_confirmed_map_page(
+                expected_modes,
+                timeout=self._loading_timeout(),
+            )
+            if not closed.success:
+                return NavigationResult(
+                    False,
+                    closed.state,
+                    f"返回主页前关闭地图页面失败：{closed.message}",
+                    map_page_mode=closed.map_page_mode,
+                )
+            state = ScreenState.SANDBOX
+        if state == ScreenState.LOADING:
+            state = self.wait_state(
+                {ScreenState.HOME, ScreenState.SANDBOX},
+                self._loading_timeout(),
+            )
+            if state == ScreenState.HOME:
+                return NavigationResult(True, state)
+        if state == ScreenState.UNKNOWN and self._recover_return_home_battle():
+            battle_recovered = True
+            state = self.classify()
+            if state == ScreenState.HOME:
+                return NavigationResult(True, state)
+        if state != ScreenState.SANDBOX:
+            if state == ScreenState.UNKNOWN:
+                detector = getattr(self, "_detect_game_session_interruption", None)
+                if callable(detector):
+                    interrupted = detector(self.vision.capture())
+                    if interrupted is not None:
+                        _kind, reason = interrupted
+                        report_user_action(self.task, reason)
+                        return NavigationResult(False, state, reason, retryable=False)
+            return NavigationResult(
+                False,
+                state,
+                "当前页面没有已确认的安全返回路径；如在设置页，请退出设置并回到主页或剧情箱庭后重试",
+            )
+
+        if self._click_chapter_home_button() is False:
+            return NavigationResult(False, state, "未确认箱庭主页按钮，未执行返回点击")
+        if self._wait_for_cartridge_home(
+            timeout=RETURN_HOME_TIMEOUT,
+        ):
+            return NavigationResult(True, ScreenState.HOME, "已从箱庭返回主页")
+        if not battle_recovered and self._recover_return_home_battle():
+            state = self.classify()
+            if state == ScreenState.HOME:
+                return NavigationResult(True, state)
+            if state == ScreenState.SANDBOX and self._click_chapter_home_button() is not False:
+                if self._wait_for_cartridge_home(timeout=RETURN_HOME_TIMEOUT):
+                    return NavigationResult(True, ScreenState.HOME, "遭遇战恢复后已从箱庭返回主页")
+        return NavigationResult(
+            False,
+            self.classify(),
+            "点击箱庭主页按钮后未在10秒内确认主页",
+        )
+
+    def _recover_return_home_battle(self) -> bool:
+        # A house click can race the encounter loading screen before TURN appears.
+        for sample in range(5):
+            frame = self.vision.capture()
+            if self._field_battle_visible(frame):
+                self.wait_for_collection_field(frame)
+                return True
+            if self._leave_walk_battle_result(frame):
+                self.wait_for_collection_field()
+                return True
+            if sample < 4:
+                self.task.sleep(0.5)
+        return False
 
     def _wait_for_cartridge_home(self, timeout: float = 10.0, interval: float = 0.35) -> bool:
         return self.task.prepare_home(
@@ -591,16 +677,7 @@ class Navigator(StoryCardNavigationMixin, SandboxNavigationMixin, TradeNavigatio
 
     @staticmethod
     def _ocr_box_center(box) -> tuple[int, int] | None:
-        values = [getattr(box, key, None) for key in ("x", "y", "width", "height")]
-        raw_box = getattr(box, "box", None)
-        if any(value is None for value in values) and raw_box is not None and len(raw_box) >= 4:
-            values = list(raw_box[:4])
-        if any(value is None for value in values):
-            return None
-        x, y, width, height = (float(value) for value in values)
-        if width <= 0 or height <= 0:
-            return None
-        return round(x + width / 2), round(y + height / 2)
+        return ocr_box_pixel_center(box, require_positive_size=True)
 
     def _status(self, key: str, value) -> None:
         try:

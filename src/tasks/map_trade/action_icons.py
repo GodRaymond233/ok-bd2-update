@@ -32,6 +32,16 @@ ACTION_ICON_BRIGHT_CORE_GRAY = 180
 ACTION_ICON_REFINEMENT_SEEDS = 6
 ACTION_ICON_RETAINED_CANDIDATES = 8
 ACTION_ICON_DISTINCT_DISTANCE_SQUARED = 25
+EIGHT_NEIGHBOR_OFFSETS = (
+    (-1, -1),
+    (-1, 0),
+    (-1, 1),
+    (0, -1),
+    (0, 1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+)
 # The action HUD is anchored to the lower-right corner of the client.  Keep
 # the calibration in reference pixels and derive all runtime bounds as
 # relative coordinates so the same matcher works at 720p through 4K.
@@ -284,20 +294,6 @@ SANDBOX_TELEPORT_ICON = ActionIconSpec(
     evidence_min_edge=TELEPORT_ICON_EVIDENCE_MIN_EDGE,
 )
 
-# This is deliberately separate from ``ACTION_ICONS``.  The latter is the
-# generic action set used by collection and cooking; this tuple is the
-# story-sandbox HUD contract and includes the fifth teleport slot.
-SANDBOX_ACTION_ICONS = (
-    SEARCH_ICON,
-    ABSORB_ICON,
-    SUMMON_ICON,
-    SUBDUE_ICON,
-    SANDBOX_TELEPORT_ICON,
-)
-INTERACT_ICON = ActionIconSpec(
-    "交互",
-    _template("交互图标", "InteractIcoGE.png"),
-)
 COOKING_ICON = ActionIconSpec(
     "制作料理",
     _template(
@@ -316,16 +312,6 @@ def in_action_slot(center, shape) -> bool:
     x, y = center[0] / shape[1], center[1] / shape[0]
     return any(left <= x <= right and top <= y <= bottom
                for left, top, right, bottom in ACTION_SLOT_CENTER_RELATIVE_ROIS.values())
-
-
-ACTION_ICONS = (
-    SEARCH_ICON,
-    ABSORB_ICON,
-    SUMMON_ICON,
-    SUBDUE_ICON,
-    INTERACT_ICON,
-    COOKING_ICON,
-)
 
 
 class ActionIconDetector:
@@ -537,29 +523,36 @@ class ActionIconDetector:
             )[:ACTION_ICON_REFINEMENT_SEEDS]
             for original, _ in seeds:
                 scaled, scaled_mask, *_ = scaled_for(original)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        if dx == dy == 0:
-                            continue
-                        result = replace(original.result, position=(
-                            original.result.position[0] + dx, original.result.position[1] + dy,
-                        ))
-                        if not in_bounds(result):
-                            continue
-                        x, y = result.position
-                        width, height = result.size
-                        patch = gray[y:y + height, x:x + width]
-                        score = float(template_match_response(patch, scaled, scaled_mask)[0, 0])
-                        pixel, zncc, gradient, edge = template_candidate_evidence(
-                            patch, scaled, scaled_mask,
-                        )
-                        result = replace(
-                            result, score=score, pixel_score=pixel, zncc_score=zncc,
-                            gradient_zncc_score=gradient, edge_score=edge,
-                        )
-                        refined = measure(replace(original, result=result))
-                        if refined is not None:
-                            measured.append(refined)
+                for dx, dy in EIGHT_NEIGHBOR_OFFSETS:
+                    result = replace(
+                        original.result,
+                        position=(
+                            original.result.position[0] + dx,
+                            original.result.position[1] + dy,
+                        ),
+                    )
+                    if not in_bounds(result):
+                        continue
+                    x, y = result.position
+                    width, height = result.size
+                    patch = gray[y : y + height, x : x + width]
+                    score = float(template_match_response(patch, scaled, scaled_mask)[0, 0])
+                    pixel, zncc, gradient, edge = template_candidate_evidence(
+                        patch,
+                        scaled,
+                        scaled_mask,
+                    )
+                    result = replace(
+                        result,
+                        score=score,
+                        pixel_score=pixel,
+                        zncc_score=zncc,
+                        gradient_zncc_score=gradient,
+                        edge_score=edge,
+                    )
+                    refined = measure(replace(original, result=result))
+                    if refined is not None:
+                        measured.append(refined)
         return self._rank_limited_candidates(measured)
 
     @staticmethod
@@ -825,7 +818,6 @@ class ActionIconDetector:
 
 __all__ = [
     "ABSORB_ICON",
-    "ACTION_ICONS",
     "ACTION_ICON_BRIGHT_CORE_GRAY",
     "ACTION_ICON_CONSENSUS_PIXEL_FLOOR",
     "ACTION_ICON_CONSENSUS_TEMPLATE_FLOOR",
@@ -849,7 +841,6 @@ __all__ = [
     "ACTION_SLOT_SEARCH_RADII_REFERENCE",
     "COOKING_ICON",
     "COOKING_ICON_SCALE_RATIOS",
-    "INTERACT_ICON",
     "SEARCH_ICON",
     "SEARCH_ICON_TEMPLATE_SCORE",
     "SEARCH_ICON_EVIDENCE_MIN_EDGE",
@@ -860,7 +851,6 @@ __all__ = [
     "SUBDUE_ICON",
     "SUMMON_ICON",
     "SANDBOX_TELEPORT_ICON",
-    "SANDBOX_ACTION_ICONS",
     "ActionIconDetection",
     "ActionIconDetector",
     "ActionIconSpec",
