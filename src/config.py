@@ -34,7 +34,7 @@ from src.ui.task_icons import DAILY_COLOR, FAILURE_PROMPT_OPTION, GROUPS
 
 # This marker is replaced with the Git tag when PyAppify creates the update
 # repository.  Source checkouts always read the project version from pyproject.
-version = "v3.1.3"
+version = "v3.1.4"
 
 
 def runtime_version(project_file: Path | None = None) -> str:
